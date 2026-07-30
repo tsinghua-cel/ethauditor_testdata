@@ -1,0 +1,326 @@
+workflows:
+- id: initial_sync
+  name: initial_sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC, pipelining
+    requests, applying them to advance fork-choice.
+  mode: sync
+  initial_state: initial_sync.idle
+  states:
+  - id: initial_sync.idle
+    label: Idle / Check Peers
+    category: network
+    transitions:
+    - guard: HasSufficientPeers
+      actions: []
+      next_state: initial_sync.select_chain
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_peers_to_sync
+        lines:
+        - 1053
+        - 1072
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'fn find_peers_to_sync(&mut self, use_black_list: bool) -> Option<Vec<PeerId>>'
+  - id: initial_sync.select_chain
+    label: Select Chain To Sync
+    category: network
+    transitions:
+    - guard: IsSyncTargetValid
+      actions:
+      - UpdateSyncTarget
+      next_state: initial_sync.build_batches
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_chain_to_sync
+        lines:
+        - 1074
+        - 1100
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: selected chain to sync (finalized root {:?}, finalized epoch {})
+  - id: initial_sync.build_batches
+    label: Build Sync Batches
+    category: network
+    transitions:
+    - guard: SyncTargetReached
+      actions: []
+      next_state: initial_sync.transition_to_forward
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if remote_head_slot <= local_head_slot
+    - guard: HasSufficientPeers
+      actions:
+      - RequestBlocksByRange
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.requesting_batches
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: let Some(mut peers_to_sync) = self.find_peers_to_sync(false)
+  - id: initial_sync.requesting_batches
+    label: Requesting Range Batches
+    category: network
+    transitions:
+    - guard: PeerIsResponsive
+      actions:
+      - ApplyBlockStateTransition
+      next_state: initial_sync.select_chain
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: self.request_blobs_and_blocks_if_ready();
+    - guard: SyncIsStalled
+      actions:
+      - SelectAlternatePeer
+      next_state: initial_sync.select_chain
+      evidence:
+        file: p2p/src/range_and_root_requests.rs
+        function: busy_range_peers
+        lines:
+        - 45
+        - 50
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: filter(|(_, time)| time.elapsed() < REQUEST_BY_RANGE_TIMEOUT)
+  - id: initial_sync.transition_to_forward
+    label: Transition To Forward Sync
+    category: mode
+    transitions:
+    - guard: LocalNodeIsSyncing
+      actions:
+      - SubscribeToSubnet
+      - SwitchToGossipSync
+      next_state: initial_sync.completed
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: SyncToP2p::SubscribeToCoreTopics.send(&self.sync_to_p2p_tx);
+  - id: initial_sync.completed
+    label: Sync Completed
+    category: state
+    transitions: []
+- id: regular_sync
+  name: regular_sync
+  description: Maintains chain head via GossipSub, handles sync logic and block processing.
+  mode: continuous
+  initial_state: regular_sync.init
+  states:
+  - id: regular_sync.init
+    label: Initialize back-sync
+    category: sync
+    transitions:
+    - guard: LocalNodeIsSyncing
+      actions:
+      - UpdateSyncTarget
+      next_state: regular_sync.sync_committee_subs
+      evidence:
+        file: p2p/src/back_sync.rs
+        function: load
+        lines:
+        - 54
+        - 73
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'pub fn load(database: &Database) -> Result<Option<Self>>'
+  - id: regular_sync.sync_committee_subs
+    label: Sync committee subscriptions
+    category: sync
+    transitions:
+    - guard: IsAltairActive
+      actions:
+      - ManagePersistentSubnets
+      next_state: regular_sync.process_sync_aggregate
+      evidence:
+        file: validator/src/own_sync_committee_subscriptions.rs
+        function: build
+        lines:
+        - 24
+        - 74
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'pub fn build(&mut self, state: &(impl PostAltairBeaconState<P> +
+          ?Sized), own_public_keys: &HashSet<PublicKeyBytes>)'
+  - id: regular_sync.process_sync_aggregate
+    label: Process Sync Aggregate
+    category: sync
+    transitions:
+    - guard: SyncCommitteeSignatureIsValid
+      actions: []
+      next_state: regular_sync.validate_voluntary_exit
+      evidence:
+        file: transition_functions/src/altair/block_processing.rs
+        function: process_sync_aggregate
+        lines:
+        - 526
+        - 589
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: verify_sync_aggregate_signature(config, pubkey_cache, state, sync_aggregate,
+          verifier)?;
+  - id: regular_sync.validate_voluntary_exit
+    label: Validate Voluntary Exit
+    category: validation
+    transitions:
+    - guard: IsElectraActive
+      actions: []
+      next_state: regular_sync.check_pending_withdrawals
+      evidence:
+        file: transition_functions/src/electra/block_processing.rs
+        function: validate_voluntary_exit_with_verifier
+        lines:
+        - 1053
+        - 1075
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: unphased::validate_voluntary_exit_with_verifier
+    - guard: ValidatorIsActive
+      actions:
+      - ProcessVoluntaryExit
+      next_state: regular_sync.init
+      evidence:
+        file: transition_functions/src/unphased/block_processing.rs
+        function: validate_voluntary_exit_with_verifier
+        lines:
+        - 622
+        - 681
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: ensure!(is_active_validator(validator, current_epoch)
+  - id: regular_sync.check_pending_withdrawals
+    label: Check Pending Withdrawals
+    category: validation
+    transitions:
+    - guard: VoluntaryExitIsValid
+      actions:
+      - ProcessVoluntaryExit
+      next_state: regular_sync.init
+      evidence:
+        file: transition_functions/src/electra/block_processing.rs
+        function: validate_voluntary_exit_with_verifier
+        lines:
+        - 1053
+        - 1075
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: ensure!(get_pending_balance_to_withdraw(state, signed_voluntary_exit.message.validator_index)
+          == 0,
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block, verifies state root against weak subjectivity checkpoint, initializes
+    fork-choice from anchor, and syncs forward to head.
+  mode: standard
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Initialize Checkpoint Sync
+    category: initial
+    transitions:
+    - guard: IsSyncTargetValid
+      actions: []
+      next_state: checkpoint_sync.load
+      evidence:
+        file: types/src/nonstandard.rs
+        function: checkpoint_synced
+        lines:
+        - 576
+        - 581
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: match self.origin { Origin::CheckpointSync => Some(self.value.clone()),
+  - id: checkpoint_sync.load
+    label: Load Checkpoint Blocks and State
+    category: processing
+    transitions:
+    - guard: StateRootMismatch
+      actions:
+      - HaltNodeOnCriticalError
+      next_state: checkpoint_sync.fatal_error
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load_state_and_blocks_from_checkpoint
+        lines:
+        - 834
+        - 840
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: ensure!( requested == computed, Error::CheckpointBlockRootMismatch
+    - guard: CheckpointWithinWeakSubjectivityPeriod
+      actions:
+      - InitializeAnchorState
+      next_state: checkpoint_sync.initialize_anchor
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 114
+        - 120
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: StateLoadStrategy::Auto { state_slot, checkpoint_sync_url, anchor_checkpoint_provider,
+  - id: checkpoint_sync.initialize_anchor
+    label: Initialize Anchor
+    category: state_update
+    transitions:
+    - guard: CheckpointWithinWeakSubjectivityPeriod
+      actions: []
+      next_state: checkpoint_sync.completed
+      evidence:
+        file: http_api/src/standard.rs
+        function: genesis
+        lines:
+        - 461
+        - 465
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: let anchor_state = anchor_checkpoint_provider.checkpoint().value.state;
+  - id: checkpoint_sync.fatal_error
+    label: Fatal Error
+    category: terminal
+    transitions: []
+  - id: checkpoint_sync.completed
+    label: Sync Completed
+    category: terminal
+    transitions: []
+generated_at: '2026-05-10T14:46:49.699143+00:00'
+_iteration: 4
+_workflow: checkpoint_sync

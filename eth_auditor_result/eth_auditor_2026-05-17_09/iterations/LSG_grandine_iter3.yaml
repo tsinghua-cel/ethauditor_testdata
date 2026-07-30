@@ -1,0 +1,570 @@
+workflows:
+- id: initial_sync
+  name: initial_sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC, pipelining
+    requests, validating batches, and managing backfill logic.
+  mode: state_machine
+  initial_state: initial_sync.eval_peers
+  states:
+  - id: initial_sync.eval_peers
+    label: Evaluate Peers for Sync
+    category: network
+    transitions:
+    - guard: HasSufficientPeers
+      actions:
+      - SelectAlternateSyncPeer
+      next_state: initial_sync.check_head
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_peers_to_sync
+        lines:
+        - 1053
+        - 1072
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'fn find_peers_to_sync(&mut self, use_black_list: bool) -> Option<Vec<PeerId>>'
+  - id: initial_sync.check_head
+    label: Check Head Slot & Build Batches
+    category: network
+    transitions:
+    - guard: SyncDistanceExceedsThreshold
+      actions:
+      - RequestBeaconBlocksByRange
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.await_range
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: pub fn build_forward_sync_batches
+    - guard: SyncTargetIsReached
+      actions:
+      - SubscribeToSubnet
+      - BackfillHistoricalBlocks
+      next_state: initial_sync.forward_synced
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if !was_forward_synced && is_forward_synced
+  - id: initial_sync.await_range
+    label: Await Range Requests
+    category: network
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.eval_peers
+      evidence:
+        file: p2p/src/range_and_root_requests.rs
+        function: busy_range_peers
+        lines:
+        - 45
+        - 50
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: time.elapsed() < REQUEST_BY_RANGE_TIMEOUT
+    - guard: SyncBatchIsContiguous
+      actions:
+      - ApplyStateTransition
+      - UpdateHead
+      next_state: initial_sync.check_head
+      evidence: null
+  - id: initial_sync.forward_synced
+    label: Forward Synced (Gossip / Backfill)
+    category: network
+    transitions:
+    - guard: SyncDistanceExceedsThreshold
+      actions:
+      - ResetSyncChain
+      - RequestBeaconBlocksByRange
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.check_head
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'if was_forward_synced && !is_forward_synced {
+
+          // Stop back-sync and sync forward.'
+- id: regular_sync
+  name: regular_sync
+  description: Main workflow for maintaining chain head, processing blocks and back-sync
+    status.
+  mode: regular_sync
+  initial_state: regular_sync.load_back_sync
+  states:
+  - id: regular_sync.load_back_sync
+    label: Load Back Sync Progress
+    category: mode
+    transitions:
+    - guard: NodeIsSyncing
+      actions:
+      - StartRangeSync
+      - UpdateSyncProgress
+      next_state: regular_sync.process_sync_aggregate
+      evidence:
+        file: p2p/src/back_sync.rs
+        function: load
+        lines:
+        - 54
+        - 73
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'pub fn load(database: &Database) -> Result<Option<Self>> {'
+  - id: regular_sync.process_sync_aggregate
+    label: Process Block Sync Aggregate
+    category: state
+    transitions:
+    - guard: SignatureIsValid
+      actions:
+      - ProcessSyncAggregate
+      - CalculateSyncCommitteeRewards
+      next_state: regular_sync.process_block
+      evidence:
+        file: transition_functions/src/altair/block_processing.rs
+        function: process_sync_aggregate
+        lines:
+        - 526
+        - 589
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'verify_sync_aggregate_signature(config, pubkey_cache, state, sync_aggregate,
+          verifier)?;
+
+          let total_active_increments ='
+  - id: regular_sync.process_block
+    label: Process Block
+    category: state
+    transitions:
+    - guard: PayloadStatusIsValid
+      actions:
+      - ProcessWithdrawals
+      - ProcessExecutionPayload
+      next_state: regular_sync.completed
+      evidence:
+        file: transition_functions/src/electra/block_processing.rs
+        function: custom_process_block
+        lines:
+        - 152
+        - 217
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'process_withdrawals(state, &block.body.execution_payload)?;
+
+          process_execution_payload'
+  - id: regular_sync.completed
+    label: Completed
+    category: state
+    transitions: []
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Fast bootstrap workflow from a trusted finalized checkpoint state.
+    Fetches the state and block, verifies integrity, and initializes node state.
+  mode: sync
+  initial_state: checkpoint_sync.load
+  states:
+  - id: checkpoint_sync.load
+    label: Load Checkpoint State
+    category: state
+    transitions:
+    - guard: StateRootMismatch
+      actions: []
+      next_state: checkpoint_sync.abort
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load_state_and_blocks_from_checkpoint
+        lines:
+        - 822
+        - 869
+        is_production: true
+        line_verified: true
+        test_reason: Production code handling checkpoint loading.
+        excerpt: "ensure!(\n                    requested == computed,\n         \
+          \           Error::CheckpointBlockRootMismatch"
+    - guard: CheckpointStateIsValid
+      actions:
+      - VerifyCheckpointStateRoot
+      - InitializeAnchorState
+      next_state: checkpoint_sync.complete
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+        is_production: true
+        line_verified: true
+        test_reason: Production code loading anchor block and state.
+        excerpt: "let anchor_block;\n        let anchor_state;\n        let unfinalized_blocks:\
+          \ UnfinalizedBlocks<P>;\n        let loaded_from_remote;\n\n        match\
+          \ state_load_strategy"
+  - id: checkpoint_sync.abort
+    label: Abort Checkpoint Initialization
+    category: state
+    transitions: []
+  - id: checkpoint_sync.complete
+    label: Anchor State Established
+    category: state
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generation
+  description: The complete workflow for generating, signing, and submitting an attestation.
+  mode: standard
+  initial_state: attestation_generate.start
+  states:
+  - id: attestation_generate.start
+    label: Determine Duties
+    category: validator
+    transitions:
+    - guard: ValidatorIsActive
+      actions:
+      - DetermineValidatorDuties
+      next_state: attestation_generate.wait_for_slot
+      evidence: null
+  - id: attestation_generate.wait_for_slot
+    label: Wait for Attestation Time
+    category: time
+    transitions:
+    - guard: ''
+      actions:
+      - DelayUntilAttestationTime
+      next_state: attestation_generate.generate_data
+      evidence: null
+  - id: attestation_generate.generate_data
+    label: Generate Attestation Data
+    category: validator
+    transitions:
+    - guard: IsElectraFork
+      actions:
+      - GenerateAttestationData
+      next_state: attestation_generate.sign
+      evidence: null
+    - guard: ''
+      actions:
+      - GenerateAttestationData
+      next_state: attestation_generate.sign
+      evidence: null
+  - id: attestation_generate.sign
+    label: Sign Attestation
+    category: validator
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions:
+      - SignAttestation
+      next_state: attestation_generate.submit_to_pool
+      evidence: null
+  - id: attestation_generate.submit_to_pool
+    label: Submit to Attestation Pool
+    category: network
+    transitions:
+    - guard: ParentBlockIsMissing
+      actions:
+      - QueueAttestation
+      next_state: attestation_generate.wait_for_missing_blocks
+      evidence:
+        file: http_api/src/standard.rs
+        function: submit_attestations_to_pool
+        lines:
+        - 3979
+        - 4085
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "wait_for_missing_blocks_with_timeout(\n        &controller,\n  \
+          \      &event_channels,\n        target_attestations"
+    - guard: BlockIsKnown
+      actions: []
+      next_state: attestation_generate.verify_and_publish
+      evidence: null
+  - id: attestation_generate.wait_for_missing_blocks
+    label: Wait for Missing Blocks
+    category: network
+    transitions:
+    - guard: ''
+      actions: []
+      next_state: attestation_generate.verify_and_publish
+      evidence: null
+  - id: attestation_generate.verify_and_publish
+    label: Verify and Publish
+    category: network
+    transitions:
+    - guard: ''
+      actions:
+      - PublishAttestation
+      next_state: attestation_generate.done
+      evidence: null
+  - id: attestation_generate.done
+    label: Done
+    category: validator
+    transitions: []
+- id: block_generate
+  name: Block Generate
+  description: Workflow for proposing and generating a beacon block.
+  mode: production
+  initial_state: block_generate.start
+  states:
+  - id: block_generate.start
+    label: Start
+    category: validator
+    transitions:
+    - guard: SelectedAsProposer
+      actions:
+      - DetermineValidatorDuties
+      next_state: block_generate.fetch_payload
+      evidence: null
+  - id: block_generate.fetch_payload
+    label: Fetch Payload
+    category: exec
+    transitions:
+    - guard: BuilderBidIsReceivedAndValid
+      actions:
+      - RequestBuilderBid
+      next_state: block_generate.assemble_blinded
+      evidence: null
+    - guard: BuilderApiTimeout
+      actions:
+      - FallbackToLocalPayload
+      next_state: block_generate.assemble
+      evidence: null
+  - id: block_generate.assemble
+    label: Assemble Block
+    category: block
+    transitions:
+    - guard: BlockIsNotSlashable
+      actions:
+      - AssembleBeaconBlock
+      - GenerateKzgCommitments
+      - SignBlock
+      next_state: block_generate.publish
+      evidence:
+        file: block_producer/src/misc.rs
+        function: hash_tree_root
+        lines:
+        - 57
+        - 62
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: Self::BeaconBlock(block) => block.hash_tree_root()
+  - id: block_generate.assemble_blinded
+    label: Assemble Blinded Block
+    category: block
+    transitions:
+    - guard: BlockIsNotSlashable
+      actions:
+      - AssembleBeaconBlock
+      - SignBlock
+      next_state: block_generate.unblind
+      evidence:
+        file: block_producer/src/misc.rs
+        function: hash_tree_root
+        lines:
+        - 57
+        - 62
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: Self::BlindedBeaconBlock(blinded_block) => blinded_block.hash_tree_root()
+  - id: block_generate.unblind
+    label: Unblind Block
+    category: exec
+    transitions:
+    - guard: PayloadStatusIsValid
+      actions:
+      - SubmitBlindedBlock
+      - UnblindBlock
+      next_state: block_generate.publish
+      evidence:
+        file: block_producer/src/misc.rs
+        function: hash_tree_root
+        lines:
+        - 57
+        - 62
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: match self { Self::BlindedBeaconBlock(blinded_block) => blinded_block.hash_tree_root(),
+          Self::BeaconBlock(block) => block.hash_tree_root() }
+  - id: block_generate.publish
+    label: Publish Block
+    category: network
+    transitions:
+    - guard: PayloadBuildingIsConfigured
+      actions:
+      - PublishBlock
+      - AttachBlobSidecars
+      - PublishBlobSidecars
+      next_state: block_generate.end
+      evidence: null
+  - id: block_generate.end
+    label: End
+    category: core
+    transitions: []
+- id: aggregate
+  name: aggregate
+  description: Aggregates attestations and sync committee contributions.
+  mode: continuous
+  initial_state: aggregate.start
+  states:
+  - id: aggregate.start
+    label: Process Contribution
+    category: committee
+    transitions:
+    - guard: SyncCommitteeMessageIsValid
+      actions:
+      - CombineAttestationSignatures
+      next_state: aggregate.fetch_aggregate
+      evidence:
+        file: operation_pools/src/sync_committee_agg_pool/pool.rs
+        function: add_sync_committee_contribution
+        lines:
+        - 91
+        - 161
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: aggregate.signature.aggregate_in_place(message.signature.try_into()?);
+    - guard: SyncCommitteeMessageIsValid
+      actions:
+      - QueueAttestation
+      next_state: aggregate.fetch_aggregate
+      evidence:
+        file: operation_pools/src/sync_committee_agg_pool/pool.rs
+        function: add_sync_committee_messages
+        lines:
+        - 163
+        - 181
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: pool_messages.insert(message);
+    - guard: SyncCommitteeDutyIsKnown
+      actions:
+      - IncludeOwnAttestation
+      - BroadcastSyncCommitteeMessage
+      next_state: aggregate.publish
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_sync_committee_messages
+        lines:
+        - 1429
+        - 1499
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: ValidatorToP2p::PublishSyncCommitteeMessage... self.sync_committee_agg_pool.aggregate_own_messages
+  - id: aggregate.fetch_aggregate
+    label: Fetch and Combine Aggregates
+    category: committee
+    transitions:
+    - guard: NoAttestationsCollected
+      actions:
+      - SkipEmptyAggregate
+      next_state: aggregate.end
+      evidence: null
+    - guard: AttestationIsTimely
+      actions:
+      - CombineAttestationSignatures
+      next_state: aggregate.end
+      evidence:
+        file: bls/bls-zkcrypto/src/signature.rs
+        function: aggregate_in_place
+        lines:
+        - 69
+        - 71
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: self.0 = self.as_raw().add(other.as_raw());
+  - id: aggregate.publish
+    label: Publish Messages
+    category: committee
+    transitions:
+    - guard: SyncCommitteeMessageIsValid
+      actions:
+      - BroadcastSyncCommitteeMessage
+      next_state: aggregate.end
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_sync_committee_messages
+        lines:
+        - 1429
+        - 1499
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: ValidatorToP2p::PublishSyncCommitteeMessage(Box::new((sync_subnet_id,
+          *sync_committee_message))).send(&self.p2p_tx);
+  - id: aggregate.end
+    label: End
+    category: committee
+    transitions: []
+- id: execute_layer_relation
+  name: execute_layer_relation
+  description: CL to EL communication and payload processing
+  mode: standard
+  initial_state: execute_layer_relation.idle
+  states:
+  - id: execute_layer_relation.idle
+    label: Idle
+    category: exec
+    transitions:
+    - guard: ExecutionEngineIsConnected
+      actions:
+      - SendNewPayload
+      next_state: execute_layer_relation.evaluate_status
+      evidence: null
+  - id: execute_layer_relation.evaluate_status
+    label: Evaluate Status
+    category: exec
+    transitions:
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateDescendants
+      - RollbackToLastValidAncestor
+      next_state: execute_layer_relation.idle
+      evidence: null
+    - guard: PayloadStatusIsValid
+      actions:
+      - NotifyForkchoiceUpdated
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: initial_payload_status
+        lines:
+        - 3431
+        - 3441
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: 'fn initial_payload_status(state: &BeaconState<P>) -> PayloadStatus
+          { ... PayloadStatus::Valid }'
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - UpdateOptimisticHead
+      next_state: execute_layer_relation.idle
+      evidence: null
+generated_at: '2026-05-17T09:38:06.465587+00:00'
+_iteration: 3
+_workflow: execute_layer_relation

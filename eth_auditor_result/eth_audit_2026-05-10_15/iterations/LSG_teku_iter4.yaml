@@ -1,0 +1,303 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC, apply
+    state transitions, and switch to regular sync.
+  mode: state_machine
+  initial_state: initial_sync.evaluating_peers
+  states:
+  - id: initial_sync.evaluating_peers
+    label: Evaluating Peers
+    category: sync
+    transitions:
+    - guard: IsSyncTargetValid
+      actions:
+      - UpdateSyncTarget
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/singlepeer/SyncManager.java
+        function: isPeerSyncSuitable
+        lines:
+        - 272
+        - 283
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'return !peersWithSyncErrors.contains(peer.getId()) && peerStatusIsConsistentWithOurNode(peerStatus)
+          && peerIsAheadOfOurNode(peerStatus, ourFinalizedEpoch);
+
+          '
+    - guard: PeerHasSufficientHeadDepth
+      actions:
+      - UpdateSyncTarget
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/singlepeer/SyncManager.java
+        function: isPeerHeadSlotAhead
+        lines:
+        - 305
+        - 314
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: return peerStatus.getHeadSlot().isGreaterThan(headSlotThreshold);
+  - id: initial_sync.syncing
+    label: Syncing
+    category: sync
+    transitions:
+    - guard: IsSyncTargetValid
+      actions:
+      - RequestBlocksByRange
+      next_state: initial_sync.evaluating_batch
+      evidence: null
+    - guard: SyncTargetReached
+      actions:
+      - SwitchToGossipSync
+      next_state: initial_sync.completed
+      evidence: null
+  - id: initial_sync.evaluating_batch
+    label: Evaluating Batch
+    category: sync
+    transitions:
+    - guard: SyncBatchIsSequential
+      actions:
+      - ApplyBlockStateTransition
+      - UpdateHead
+      next_state: initial_sync.syncing
+      evidence: null
+    - guard: SyncBatchValidationFailed
+      actions:
+      - DisconnectPeer
+      next_state: initial_sync.evaluating_peers
+      evidence: null
+  - id: initial_sync.completed
+    label: Completed
+    category: sync
+    transitions: []
+- id: regular_sync
+  name: regular_sync
+  description: Offline block state transition processing acting as a pseudo-sync core
+    logic runner.
+  mode: offline
+  initial_state: regular_sync.init
+  states:
+  - id: regular_sync.init
+    label: Initialize State Transition
+    category: initial
+    transitions:
+    - guard: IsSszDecodingSuccessful
+      actions:
+      - ApplyBlockStateTransition
+      next_state: regular_sync.reading_blocks
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/cli/subcommand/TransitionCommand.java
+        function: processStateTransition
+        lines:
+        - 133
+        - 161
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: BeaconState state = readState(spec, inData);
+  - id: regular_sync.reading_blocks
+    label: Read Block Data
+    category: processing
+    transitions:
+    - guard: IsSszDecodingSuccessful
+      actions:
+      - ApplyBlockStateTransition
+      next_state: regular_sync.transitioning
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/cli/subcommand/TransitionCommand.java
+        function: readBlock
+        lines:
+        - 184
+        - 197
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: return spec.deserializeSignedBeaconBlock(Bytes.wrap(blockDataBytesArray));
+  - id: regular_sync.transitioning
+    label: Save Post-State
+    category: processing
+    transitions:
+    - guard: IsSszDecodingSuccessful
+      actions:
+      - SaveBeaconState
+      next_state: regular_sync.completed
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/cli/subcommand/TransitionCommand.java
+        function: processStateTransition
+        lines:
+        - 133
+        - 161
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: out.write(result.sszSerialize().toArrayUnsafe());
+  - id: regular_sync.regenerating_state
+    label: Regenerate Streaming State
+    category: processing
+    transitions:
+    - guard: BlockIsKnownValid
+      actions:
+      - ApplyBlockStateTransition
+      next_state: regular_sync.completed
+      evidence:
+        file: ethereum/dataproviders/src/main/java/tech/pegasys/teku/dataproviders/generators/StreamingStateRegenerator.java
+        function: processBlock
+        lines:
+        - 37
+        - 43
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: state = spec.replayValidatedBlock(state, block);
+  - id: regular_sync.completed
+    label: Completed Transition
+    category: final
+    transitions: []
+- id: checkpoint_sync
+  name: checkpoint_sync
+  description: Fast bootstrap from a trusted finalized checkpoint.
+  mode: sync
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Initialization
+    category: mode
+    transitions:
+    - guard: IsSyncTargetValid
+      actions:
+      - DownloadCheckpointState
+      - InitializeDepositSnapshot
+      next_state: checkpoint_sync.fetching_state
+      evidence:
+        file: ethereum/networks/src/main/java/tech/pegasys/teku/networks/Eth2NetworkConfiguration.java
+        function: checkpointSyncUrl
+        lines:
+        - 615
+        - 622
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: this.genesisState = Optional.of(UrlSanitizer.appendPath(checkpointSyncUrl,
+          GENESIS_STATE_URL_PATH));
+  - id: checkpoint_sync.fetching_state
+    label: Fetching Checkpoint State
+    category: network
+    transitions:
+    - guard: IsSyncTargetValid
+      actions: []
+      next_state: checkpoint_sync.validating_ws
+      evidence:
+        file: services/powchain/src/main/java/tech/pegasys/teku/services/powchain/PowchainConfiguration.java
+        function: checkpointSyncDepositSnapshotUrl
+        lines:
+        - 212
+        - 218
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: this.checkpointSyncDepositSnapshotUrl = Optional.of(UrlSanitizer.appendPath(checkpointSyncUrl,
+          DEPOSIT_SNAPSHOT_URL_PATH));
+  - id: checkpoint_sync.validating_ws
+    label: Validating Weak Subjectivity
+    category: validation
+    transitions:
+    - guard: CheckpointWithinWeakSubjectivityPeriod
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceFromAnchor
+      next_state: checkpoint_sync.initializing
+      evidence:
+        file: services/beaconchain/src/main/java/tech/pegasys/teku/services/beaconchain/WeakSubjectivityInitializer.java
+        function: validateAnchorIsWithinWeakSubjectivityPeriod
+        lines:
+        - 151
+        - 179
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: final UInt64 checkpointSlot = spec.computeStartSlotAtEpoch(initialAnchor.getCheckpoint().getEpoch());
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - HaltNodeOnCriticalError
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: infrastructure/logging/src/main/java/tech/pegasys/teku/infrastructure/logging/WeakSubjectivityLogger.java
+        function: finalizedCheckpointOutsideOfWeakSubjectivityPeriod
+        lines:
+        - 59
+        - 66
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: logWithColorIfLevelGreaterThanInfo(level, msg, ColorConsolePrinter.Color.RED);
+    - guard: UnboundedSlotProcessing
+      actions:
+      - TriggerOOM
+      next_state: checkpoint_sync.vuln_unbounded_empty_slots
+      evidence:
+        file: services/beaconchain/src/main/java/tech/pegasys/teku/services/beaconchain/WeakSubjectivityInitializer.java
+        function: validateAnchorIsWithinWeakSubjectivityPeriod
+        lines:
+        - 151
+        - 179
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "if (initialAnchor.getState().getSlot().isLessThan(checkpointSlot))\
+          \ {\n      // play empty slot up to checkpoint slot\n      try {\n     \
+          \   stateAtCheckpoint = spec.processSlots(initialAnchor.getState(), checkpointSlot);"
+  - id: checkpoint_sync.vuln_unbounded_empty_slots
+    label: '[VULN] Unbounded Empty Slot Processing'
+    category: state
+    transitions: []
+  - id: checkpoint_sync.initializing
+    label: Initializing Anchor
+    category: state
+    transitions:
+    - guard: IsSyncTargetValid
+      actions:
+      - InitiateHistoricalSync
+      next_state: checkpoint_sync.historical_sync
+      evidence:
+        file: services/beaconchain/src/main/java/tech/pegasys/teku/services/beaconchain/BeaconChainController.java
+        function: validateWeakSubjectivityPeriod
+        lines:
+        - 583
+        - 590
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "wsInitializer.validateAnchorIsWithinWeakSubjectivityPeriod(\n  \
+          \      latestFinalizedAnchor, currentSlot, spec, wsCalculator);"
+  - id: checkpoint_sync.historical_sync
+    label: Backfilling Historical Blocks
+    category: state
+    transitions:
+    - guard: HistoricalBlockSyncCompleted
+      actions: []
+      next_state: checkpoint_sync.completed
+      evidence:
+        file: storage/src/main/java/tech/pegasys/teku/storage/server/kvstore/dataaccess/V4HotKvStoreDao.java
+        function: setWeakSubjectivityCheckpoint
+        lines:
+        - 234
+        - 237
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: transaction.put(schema.getVariableWeakSubjectivityCheckpoint(), checkpoint);
+  - id: checkpoint_sync.completed
+    label: Sync Completed
+    category: state
+    transitions: []
+  - id: checkpoint_sync.failed
+    label: Sync Failed
+    category: state
+    transitions: []
+generated_at: '2026-05-10T14:47:29.720333+00:00'
+_iteration: 4
+_workflow: checkpoint_sync

@@ -1,0 +1,632 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: 'Bulk-downloads blocks from peers via BeaconBlocksByRange RPC. The
+    sync process is two-phased: first syncing to the highest known finalized epoch,
+    then syncing from there to the current chain head. It includes P2P peer selection,
+    scoring, and data fetching for both blocks and blob sidecars.'
+  mode: sequential
+  initial_state: initial_sync.starting
+  states:
+  - id: initial_sync.starting
+    label: Starting
+    category: initialization
+    transitions:
+    - guard: ctx.Int(MinSyncPeers.Name)
+      actions:
+      - ConfigureMinimumPeers
+      next_state: initial_sync.starting
+      evidence:
+        file: cmd/beacon-chain/flags/config.go
+        function: configureMinimumPeers
+        lines: &id001
+        - 108
+        - 114
+      method_calls:
+      - configureMinimumPeers
+      normalized_methods:
+      - CheckStaticPeerConfig
+      scenario_ids: []
+      transition_type: static
+    - guard: flags.Get().BlockBatchLimitBurstFactor > 0
+      actions:
+      - ConfigureRateLimiter
+      next_state: initial_sync.starting
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+        function: newBlocksFetcher
+        lines: &id002
+        - 152
+        - 155
+      method_calls:
+      - leakybucket.NewCollector
+      normalized_methods:
+      - CheckStaticRequestLimits
+      scenario_ids: []
+      transition_type: static
+    - guard: s.cfg.ClockWaiter.WaitForClock(s.ctx)
+      actions:
+      - StartInitialSync
+      next_state: initial_sync.waiting_for_peers
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: Start
+        lines: &id003
+        - 137
+        - 141
+      method_calls:
+      - s.cfg.ClockWaiter.WaitForClock
+      normalized_methods: []
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.waiting_for_peers
+    label: Waiting for Peers
+    category: p2p
+    transitions:
+    - guard: len(peers) < required
+      actions:
+      - SleepForPeerDiscovery
+      next_state: initial_sync.waiting_for_peers
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: waitForMinimumPeers
+        lines: &id004
+        - 338
+        - 346
+      method_calls:
+      - s.cfg.P2P.Peers().BestNonFinalized
+      - time.Sleep
+      normalized_methods:
+      - DiscoverOrTrackPeers
+      scenario_ids:
+      - wait-minimum-peers
+      transition_type: normal
+    - guard: len(peers) >= required
+      actions:
+      - StartTwoPhaseSync
+      next_state: initial_sync.syncing_to_finalized
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: waitForMinimumPeers
+        lines: &id005
+        - 338
+        - 340
+      method_calls:
+      - s.waitForMinimumPeers
+      - s.roundRobinSync
+      normalized_methods:
+      - WaitForSuitablePeers
+      - StartRangeSync
+      scenario_ids:
+      - wait-minimum-peers
+      - p2p_peer_status_gate
+      transition_type: normal
+  - id: initial_sync.syncing_to_finalized
+    label: Syncing to Finalized
+    category: apply
+    transitions:
+    - guard: f.mode == modeStopOnFinalizedEpoch
+      actions:
+      - SelectFinalizedSyncTarget
+      next_state: initial_sync.syncing_to_finalized
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher_utils.go
+        function: calculateHeadAndTargetEpochs
+        lines: &id006
+        - 348
+        - 353
+      method_calls:
+      - f.chain.FinalizedCheckpt
+      - f.p2p.Peers().BestFinalized
+      normalized_methods:
+      - SelectSyncTarget
+      scenario_ids:
+      - target_drift_boundary
+      transition_type: boundary
+    - guard: 'true'
+      actions:
+      - RequestBlockRange
+      next_state: initial_sync.syncing_to_finalized
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+        function: fetchBlocksFromPeer
+        lines: &id019
+        - 451
+        - 463
+      method_calls:
+      - f.fetchBlocksFromPeer
+      normalized_methods:
+      - FetchBlocksByRange
+      scenario_ids: []
+      transition_type: normal
+    - guard: blockVersion >= version.Deneb
+      actions:
+      - RequestBlobSidecarRange
+      next_state: initial_sync.syncing_to_finalized
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+        function: requestBlobs
+        lines: &id007
+        - 758
+        - 775
+      method_calls:
+      - f.requestBlobs
+      normalized_methods:
+      - FetchBlobSidecarsByRange
+      scenario_ids:
+      - deneb-origin-sidecars
+      transition_type: boundary
+    - guard: c.seq[i].state == batchImportable
+      actions:
+      - ImportBatch
+      next_state: initial_sync.syncing_to_finalized
+      evidence:
+        file: beacon-chain/sync/backfill/batcher.go
+        function: importable
+        lines: &id008
+        - 121
+        - 124
+      method_calls:
+      - s.batchSeq.importable
+      - s.batchImporter
+      normalized_methods:
+      - ValidateBlockBatch
+      - ApplyBlockBatch
+      scenario_ids: []
+      transition_type: normal
+    - guard: len(ib.blocks) == 0
+      actions:
+      - MarkBatchAsFailed
+      next_state: initial_sync.syncing_to_finalized
+      evidence:
+        file: beacon-chain/sync/backfill/service.go
+        function: importBatches
+        lines: &id009
+        - 170
+        - 175
+      method_calls:
+      - s.batchSeq.update
+      normalized_methods:
+      - RetryRangeRequest
+      scenario_ids:
+      - empty_slot_sparse_response
+      transition_type: error
+    - guard: isPunishableError(err)
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.handling_bad_peer
+      evidence:
+        file: beacon-chain/sync/initial-sync/round_robin.go
+        function: updatePeerScorerStats
+        lines: &id010
+        - 465
+        - 471
+      method_calls:
+      - s.downscorePeer
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids:
+      - invalid_batch_retry
+      - p2p_peer_status_gate
+      - blob_inclusion_proof_failure
+      transition_type: error
+    - guard: s.cfg.Chain.HeadSlot() != slots.CurrentSlot(s.genesisTime)
+      actions:
+      - SwitchToHeadSync
+      next_state: initial_sync.syncing_to_head
+      evidence:
+        file: beacon-chain/sync/initial-sync/round_robin.go
+        function: roundRobinSync
+        lines: &id011
+        - 56
+        - 63
+      method_calls:
+      - s.syncToFinalizedEpoch
+      - s.syncToNonFinalizedEpoch
+      normalized_methods:
+      - CheckSyncCompletion
+      - SwitchSyncMode
+      scenario_ids:
+      - target_drift_boundary
+      transition_type: boundary
+    - guard: s.cfg.Chain.HeadSlot() == slots.CurrentSlot(s.genesisTime)
+      actions:
+      - CompleteInitialSync
+      next_state: initial_sync.completed
+      evidence:
+        file: beacon-chain/sync/initial-sync/round_robin.go
+        function: roundRobinSync
+        lines: &id012
+        - 53
+        - 55
+      method_calls:
+      - s.cfg.Chain.HeadSlot
+      normalized_methods:
+      - CheckSyncCompletion
+      scenario_ids: []
+      transition_type: boundary
+  - id: initial_sync.syncing_to_head
+    label: Syncing to Head
+    category: apply
+    transitions:
+    - guard: f.mode != modeStopOnFinalizedEpoch
+      actions:
+      - SelectHeadSyncTarget
+      next_state: initial_sync.syncing_to_head
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher_utils.go
+        function: calculateHeadAndTargetEpochs
+        lines: &id013
+        - 358
+        - 361
+      method_calls:
+      - f.chain.HeadSlot
+      - f.p2p.Peers().BestNonFinalized
+      normalized_methods:
+      - SelectSyncTarget
+      scenario_ids: []
+      transition_type: normal
+    - guard: verification.IsBlobValidationFailure(err)
+      actions:
+      - DownscorePeerForBlobs
+      next_state: initial_sync.handling_bad_peer
+      evidence:
+        file: beacon-chain/sync/initial-sync/round_robin.go
+        function: updatePeerScorerStats
+        lines: &id014
+        - 466
+        - 468
+      method_calls:
+      - s.downscorePeer
+      normalized_methods:
+      - ValidateBlobSidecars
+      - PenalizePeer
+      scenario_ids:
+      - invalid_batch_retry
+      - blob_inclusion_proof_failure
+      transition_type: error
+    - guard: errors.Is(response.err, errSlotIsTooHigh)
+      actions:
+      - AdjustSyncWindow
+      next_state: initial_sync.syncing_to_head
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_queue.go
+        function: onDataReceivedEvent
+        lines: &id015
+        - 338
+        - 343
+      method_calls: []
+      normalized_methods:
+      - HandleTargetDrift
+      scenario_ids:
+      - reorg_during_sync
+      transition_type: error
+    - guard: range queue.fetchedData
+      actions:
+      - SignalSyncCompleted
+      next_state: initial_sync.completed
+      evidence:
+        file: beacon-chain/sync/initial-sync/round_robin.go
+        function: syncToNonFinalizedEpoch
+        lines: &id016
+        - 133
+        - 138
+      method_calls:
+      - s.processFetchedDataRegSync
+      normalized_methods:
+      - ApplyBlockBatch
+      - CheckSyncCompletion
+      scenario_ids:
+      - target_drift_boundary
+      transition_type: boundary
+  - id: initial_sync.handling_bad_peer
+    label: Handling Bad Peer
+    category: recovery
+    transitions:
+    - guard: err := s.cfg.p2p.Peers().Scorers().ValidationError(id)
+      actions:
+      - ApplyValidationErrorPenalty
+      next_state: initial_sync.handling_bad_peer
+      evidence:
+        file: beacon-chain/sync/rpc_goodbye.go
+        function: disconnectBadPeer
+        lines: &id017
+        - 78
+        - 79
+      method_calls:
+      - s.cfg.p2p.Peers().Scorers().ValidationError
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+    - guard: 'true'
+      actions:
+      - DisconnectPeer
+      next_state: initial_sync.syncing_to_finalized
+      evidence:
+        file: beacon-chain/sync/rpc_goodbye.go
+        function: disconnectBadPeer
+        lines: &id020
+        - 83
+        - 85
+      method_calls:
+      - s.sendGoodByeAndDisconnect
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.completed
+    label: Completed
+    category: completion
+    transitions:
+    - guard: s.shouldReSync()
+      actions:
+      - TriggerResync
+      next_state: initial_sync.waiting_for_peers
+      evidence:
+        file: beacon-chain/sync/rpc_status.go
+        function: resyncIfBehind
+        lines: &id018
+        - 102
+        - 103
+      method_calls:
+      - s.shouldReSync
+      - s.Resync
+      normalized_methods:
+      - DetectSyncStall
+      - AbortOrRestartSync
+      scenario_ids:
+      - sync_stall
+      transition_type: error
+generated_at: '2026-06-29T08:34:56.232933+00:00'
+guards:
+- name: ctx.Int(MinSyncPeers.Name)
+  category: static
+  description: Code-backed guard for `initial_sync.starting` -> `initial_sync.starting`.
+  evidence_file: cmd/beacon-chain/flags/config.go
+  evidence_function: configureMinimumPeers
+  evidence_lines: *id001
+- name: flags.Get().BlockBatchLimitBurstFactor > 0
+  category: static
+  description: Code-backed guard for `initial_sync.starting` -> `initial_sync.starting`.
+  evidence_file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+  evidence_function: newBlocksFetcher
+  evidence_lines: *id002
+- name: s.cfg.ClockWaiter.WaitForClock(s.ctx)
+  category: initialization
+  description: Code-backed guard for `initial_sync.starting` -> `initial_sync.waiting_for_peers`.
+  evidence_file: beacon-chain/sync/initial-sync/service.go
+  evidence_function: Start
+  evidence_lines: *id003
+- name: len(peers) < required
+  category: p2p
+  description: Code-backed guard for `initial_sync.waiting_for_peers` -> `initial_sync.waiting_for_peers`.
+  evidence_file: beacon-chain/sync/initial-sync/service.go
+  evidence_function: waitForMinimumPeers
+  evidence_lines: *id004
+- name: len(peers) >= required
+  category: p2p
+  description: Code-backed guard for `initial_sync.waiting_for_peers` -> `initial_sync.syncing_to_finalized`.
+  evidence_file: beacon-chain/sync/initial-sync/service.go
+  evidence_function: waitForMinimumPeers
+  evidence_lines: *id005
+- name: f.mode == modeStopOnFinalizedEpoch
+  category: boundary
+  description: Code-backed guard for `initial_sync.syncing_to_finalized` -> `initial_sync.syncing_to_finalized`.
+  evidence_file: beacon-chain/sync/initial-sync/blocks_fetcher_utils.go
+  evidence_function: calculateHeadAndTargetEpochs
+  evidence_lines: *id006
+- name: blockVersion >= version.Deneb
+  category: boundary
+  description: Code-backed guard for `initial_sync.syncing_to_finalized` -> `initial_sync.syncing_to_finalized`.
+  evidence_file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+  evidence_function: requestBlobs
+  evidence_lines: *id007
+- name: c.seq[i].state == batchImportable
+  category: apply
+  description: Code-backed guard for `initial_sync.syncing_to_finalized` -> `initial_sync.syncing_to_finalized`.
+  evidence_file: beacon-chain/sync/backfill/batcher.go
+  evidence_function: importable
+  evidence_lines: *id008
+- name: len(ib.blocks) == 0
+  category: error
+  description: Code-backed guard for `initial_sync.syncing_to_finalized` -> `initial_sync.syncing_to_finalized`.
+  evidence_file: beacon-chain/sync/backfill/service.go
+  evidence_function: importBatches
+  evidence_lines: *id009
+- name: isPunishableError(err)
+  category: error
+  description: Code-backed guard for `initial_sync.syncing_to_finalized` -> `initial_sync.handling_bad_peer`.
+  evidence_file: beacon-chain/sync/initial-sync/round_robin.go
+  evidence_function: updatePeerScorerStats
+  evidence_lines: *id010
+- name: s.cfg.Chain.HeadSlot() != slots.CurrentSlot(s.genesisTime)
+  category: boundary
+  description: Code-backed guard for `initial_sync.syncing_to_finalized` -> `initial_sync.syncing_to_head`.
+  evidence_file: beacon-chain/sync/initial-sync/round_robin.go
+  evidence_function: roundRobinSync
+  evidence_lines: *id011
+- name: s.cfg.Chain.HeadSlot() == slots.CurrentSlot(s.genesisTime)
+  category: boundary
+  description: Code-backed guard for `initial_sync.syncing_to_finalized` -> `initial_sync.completed`.
+  evidence_file: beacon-chain/sync/initial-sync/round_robin.go
+  evidence_function: roundRobinSync
+  evidence_lines: *id012
+- name: f.mode != modeStopOnFinalizedEpoch
+  category: apply
+  description: Code-backed guard for `initial_sync.syncing_to_head` -> `initial_sync.syncing_to_head`.
+  evidence_file: beacon-chain/sync/initial-sync/blocks_fetcher_utils.go
+  evidence_function: calculateHeadAndTargetEpochs
+  evidence_lines: *id013
+- name: verification.IsBlobValidationFailure(err)
+  category: error
+  description: Code-backed guard for `initial_sync.syncing_to_head` -> `initial_sync.handling_bad_peer`.
+  evidence_file: beacon-chain/sync/initial-sync/round_robin.go
+  evidence_function: updatePeerScorerStats
+  evidence_lines: *id014
+- name: errors.Is(response.err, errSlotIsTooHigh)
+  category: error
+  description: Code-backed guard for `initial_sync.syncing_to_head` -> `initial_sync.syncing_to_head`.
+  evidence_file: beacon-chain/sync/initial-sync/blocks_queue.go
+  evidence_function: onDataReceivedEvent
+  evidence_lines: *id015
+- name: range queue.fetchedData
+  category: boundary
+  description: Code-backed guard for `initial_sync.syncing_to_head` -> `initial_sync.completed`.
+  evidence_file: beacon-chain/sync/initial-sync/round_robin.go
+  evidence_function: syncToNonFinalizedEpoch
+  evidence_lines: *id016
+- name: err := s.cfg.p2p.Peers().Scorers().ValidationError(id)
+  category: error
+  description: Code-backed guard for `initial_sync.handling_bad_peer` -> `initial_sync.handling_bad_peer`.
+  evidence_file: beacon-chain/sync/rpc_goodbye.go
+  evidence_function: disconnectBadPeer
+  evidence_lines: *id017
+- name: s.shouldReSync()
+  category: error
+  description: Code-backed guard for `initial_sync.completed` -> `initial_sync.waiting_for_peers`.
+  evidence_file: beacon-chain/sync/rpc_status.go
+  evidence_function: resyncIfBehind
+  evidence_lines: *id018
+actions:
+- name: ConfigureMinimumPeers
+  category: static
+  description: Code-backed action on `initial_sync.starting` when guard `ctx.Int(MinSyncPeers.Name)`
+    is taken.
+  evidence_file: cmd/beacon-chain/flags/config.go
+  evidence_function: configureMinimumPeers
+  evidence_lines: *id001
+- name: ConfigureRateLimiter
+  category: static
+  description: Code-backed action on `initial_sync.starting` when guard `flags.Get().BlockBatchLimitBurstFactor
+    > 0` is taken.
+  evidence_file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+  evidence_function: newBlocksFetcher
+  evidence_lines: *id002
+- name: StartInitialSync
+  category: initialization
+  description: Code-backed action on `initial_sync.starting` when guard `s.cfg.ClockWaiter.WaitForClock(s.ctx)`
+    is taken.
+  evidence_file: beacon-chain/sync/initial-sync/service.go
+  evidence_function: Start
+  evidence_lines: *id003
+- name: SleepForPeerDiscovery
+  category: p2p
+  description: Code-backed action on `initial_sync.waiting_for_peers` when guard `len(peers)
+    < required` is taken.
+  evidence_file: beacon-chain/sync/initial-sync/service.go
+  evidence_function: waitForMinimumPeers
+  evidence_lines: *id004
+- name: StartTwoPhaseSync
+  category: p2p
+  description: Code-backed action on `initial_sync.waiting_for_peers` when guard `len(peers)
+    >= required` is taken.
+  evidence_file: beacon-chain/sync/initial-sync/service.go
+  evidence_function: waitForMinimumPeers
+  evidence_lines: *id005
+- name: SelectFinalizedSyncTarget
+  category: boundary
+  description: Code-backed action on `initial_sync.syncing_to_finalized` when guard
+    `f.mode == modeStopOnFinalizedEpoch` is taken.
+  evidence_file: beacon-chain/sync/initial-sync/blocks_fetcher_utils.go
+  evidence_function: calculateHeadAndTargetEpochs
+  evidence_lines: *id006
+- name: RequestBlockRange
+  category: apply
+  description: Code-backed action on `initial_sync.syncing_to_finalized` when guard
+    `true` is taken.
+  evidence_file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+  evidence_function: fetchBlocksFromPeer
+  evidence_lines: *id019
+- name: RequestBlobSidecarRange
+  category: boundary
+  description: Code-backed action on `initial_sync.syncing_to_finalized` when guard
+    `blockVersion >= version.Deneb` is taken.
+  evidence_file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+  evidence_function: requestBlobs
+  evidence_lines: *id007
+- name: ImportBatch
+  category: apply
+  description: Code-backed action on `initial_sync.syncing_to_finalized` when guard
+    `c.seq[i].state == batchImportable` is taken.
+  evidence_file: beacon-chain/sync/backfill/batcher.go
+  evidence_function: importable
+  evidence_lines: *id008
+- name: MarkBatchAsFailed
+  category: state
+  description: A sync batch's state is updated to reflect a processing failure.
+  evidence_file: beacon_node/network/src/sync/backfill_sync/mod.rs
+  evidence_function: on_batch_process_result
+  evidence_lines:
+  - 623
+- name: DownscorePeer
+  category: error
+  description: Code-backed action on `initial_sync.syncing_to_finalized` when guard
+    `isPunishableError(err)` is taken.
+  evidence_file: beacon-chain/sync/initial-sync/round_robin.go
+  evidence_function: updatePeerScorerStats
+  evidence_lines: *id010
+- name: SwitchToHeadSync
+  category: boundary
+  description: Code-backed action on `initial_sync.syncing_to_finalized` when guard
+    `s.cfg.Chain.HeadSlot() != slots.CurrentSlot(s.genesisTime)` is taken.
+  evidence_file: beacon-chain/sync/initial-sync/round_robin.go
+  evidence_function: roundRobinSync
+  evidence_lines: *id011
+- name: CompleteInitialSync
+  category: boundary
+  description: Code-backed action on `initial_sync.syncing_to_finalized` when guard
+    `s.cfg.Chain.HeadSlot() == slots.CurrentSlot(s.genesisTime)` is taken.
+  evidence_file: beacon-chain/sync/initial-sync/round_robin.go
+  evidence_function: roundRobinSync
+  evidence_lines: *id012
+- name: SelectHeadSyncTarget
+  category: apply
+  description: Code-backed action on `initial_sync.syncing_to_head` when guard `f.mode
+    != modeStopOnFinalizedEpoch` is taken.
+  evidence_file: beacon-chain/sync/initial-sync/blocks_fetcher_utils.go
+  evidence_function: calculateHeadAndTargetEpochs
+  evidence_lines: *id013
+- name: DownscorePeerForBlobs
+  category: error
+  description: Code-backed action on `initial_sync.syncing_to_head` when guard `verification.IsBlobValidationFailure(err)`
+    is taken.
+  evidence_file: beacon-chain/sync/initial-sync/round_robin.go
+  evidence_function: updatePeerScorerStats
+  evidence_lines: *id014
+- name: AdjustSyncWindow
+  category: error
+  description: Code-backed action on `initial_sync.syncing_to_head` when guard `errors.Is(response.err,
+    errSlotIsTooHigh)` is taken.
+  evidence_file: beacon-chain/sync/initial-sync/blocks_queue.go
+  evidence_function: onDataReceivedEvent
+  evidence_lines: *id015
+- name: SignalSyncCompleted
+  category: state
+  description: Returns a status indicating that the sync process for this chain has
+    successfully completed.
+  evidence_file: beacon_node/network/src/sync/backfill_sync/mod.rs
+  evidence_function: on_batch_process_result
+  evidence_lines:
+  - 610
+- name: ApplyValidationErrorPenalty
+  category: error
+  description: Code-backed action on `initial_sync.handling_bad_peer` when guard `err
+    := s.cfg.p2p.Peers().Scorers().ValidationError(id)` is taken.
+  evidence_file: beacon-chain/sync/rpc_goodbye.go
+  evidence_function: disconnectBadPeer
+  evidence_lines: *id017
+- name: DisconnectPeer
+  category: error
+  description: Code-backed action on `initial_sync.handling_bad_peer` when guard `true`
+    is taken.
+  evidence_file: beacon-chain/sync/rpc_goodbye.go
+  evidence_function: disconnectBadPeer
+  evidence_lines: *id020
+- name: TriggerResync
+  category: error
+  description: Code-backed action on `initial_sync.completed` when guard `s.shouldReSync()`
+    is taken.
+  evidence_file: beacon-chain/sync/rpc_status.go
+  evidence_function: resyncIfBehind
+  evidence_lines: *id018

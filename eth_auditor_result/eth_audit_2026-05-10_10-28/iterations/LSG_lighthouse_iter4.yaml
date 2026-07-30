@@ -1,0 +1,936 @@
+workflows:
+- id: initial_sync
+  name: Initial Chain Synchronization
+  description: Handles the synchronization of the beacon chain blocks via range sync,
+    custody backfilling, and peer status processing to catch up with the network.
+  mode: Normal
+  initial_state: initial_sync.manager.update_peer_state
+  states:
+  - id: initial_sync.manager.update_peer_state
+    label: Update Peer Sync Status
+    category: network
+    transitions:
+    - guard: IsPeerConnected
+      actions:
+      - UpdateSyncStatus
+      next_state: initial_sync.manager.update_sync_state
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_peer_sync_state
+        lines:
+        - 542
+        - 586
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: let update_sync_status = self.network_globals().peers.write().update_sync_status(peer_id,
+          new_state.clone());
+  - id: initial_sync.manager.update_sync_state
+    label: Update Sync State
+    category: network
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - UpdateSyncStatus
+      next_state: initial_sync.backfill.starting
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: No range sync, so we decide if we are stalled or synced.
+  - id: initial_sync.backfill.starting
+    label: Start Custody Backfill
+    category: network
+    transitions:
+    - guard: IsHistoricalSyncComplete
+      actions:
+      - UpdateSyncStatus
+      next_state: initial_sync.backfill.completed
+      evidence:
+        file: beacon_node/network/src/sync/custody_backfill_sync/mod.rs
+        function: start
+        lines:
+        - 236
+        - 306
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if self.check_completed() { self.set_state(CustodyBackFillState::Completed);
+          }
+  - id: initial_sync.backfill.completed
+    label: Completed Backfill Sync
+    category: network
+    transitions:
+    - guard: IsNodeFullySynced
+      actions:
+      - UpdateSyncStatus
+      next_state: initial_sync.aggregation.inserting
+      evidence:
+        file: beacon_node/network/src/sync/custody_backfill_sync/mod.rs
+        function: fully_synced_peer_joined
+        lines:
+        - 1121
+        - 1125
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if matches!(self.state(), CustodyBackFillState::Pending(_)) {
+  - id: initial_sync.aggregation.inserting
+    label: Insert Aggregation Message
+    category: committee
+    transitions:
+    - guard: AttestationIsTooOld
+      actions:
+      - DropInvalidMessage
+      next_state: initial_sync.sync_committee.verifying
+      evidence:
+        file: beacon_node/beacon_chain/src/naive_aggregation_pool.rs
+        function: insert
+        lines:
+        - 477
+        - 520
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if slot < lowest_permissible_slot { return Err(Error::SlotTooLow
+          { slot, lowest_permissible_slot }); }
+  - id: initial_sync.sync_committee.verifying
+    label: Verify Sync Committee Message
+    category: committee
+    transitions:
+    - guard: SyncCommitteeMessageIsTimely
+      actions:
+      - ProcessSyncCommitteeMessage
+      next_state: initial_sync.manager.update_peer_state
+      evidence:
+        file: beacon_node/beacon_chain/src/sync_committee_verification.rs
+        function: verify
+        lines:
+        - 452
+        - 550
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: verify_propagation_slot_range(&chain.slot_clock, &sync_message, &chain.spec)?;
+- id: regular_sync
+  name: Regular Sync
+  description: Maintains chain head via GossipSub, processes sync committee messages,
+    and manages transitions to range sync if falling behind.
+  mode: gossip
+  initial_state: regular_sync.idle
+  states:
+  - id: regular_sync.idle
+    label: Idle / Wait for Message
+    category: network
+    transitions:
+    - guard: IsPeerConnected
+      actions:
+      - UpdateSyncStatus
+      next_state: regular_sync.update_peer_state
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_peer_sync_state
+        lines:
+        - 542
+        - 586
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "fn update_peer_sync_state(\n        &mut self,\n        peer_id:\
+          \ &PeerId,\n        local_sync_info: &SyncInfo,"
+    - guard: IsSyncCommitteeMessageValid
+      actions:
+      - ProcessSyncCommitteeMessage
+      next_state: regular_sync.process_sync_signature
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_sync_committee_signature
+        lines:
+        - 1872
+        - 1926
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "pub fn process_gossip_sync_committee_signature(\n        self: &Arc<Self>,\n\
+          \        message_id: MessageId,\n        peer_id: PeerId,"
+    - guard: IsSyncCommitteeMessageValid
+      actions:
+      - ProcessSyncCommitteeContributions
+      next_state: regular_sync.process_sync_contribution
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_sync_committee_contribution
+        lines:
+        - 1934
+        - 1986
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "pub fn process_sync_committee_contribution(\n        self: &Arc<Self>,\n\
+          \        message_id: MessageId,\n        peer_id: PeerId,"
+    - guard: IsHistoricalSyncEnabled
+      actions:
+      - BackfillHistoricalBlocks
+      next_state: regular_sync.backfill_start
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync/mod.rs
+        function: start
+        lines:
+        - 211
+        - 283
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "pub fn start(\n        &mut self,\n        network: &mut SyncNetworkContext<T>,\n\
+          \    ) -> Result<SyncStart, BackFillError> {"
+  - id: regular_sync.update_peer_state
+    label: Update Peer Sync State
+    category: network
+    transitions:
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - FallbackToRangeSync
+      next_state: regular_sync.range_sync_fallback
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "Some((RangeSyncType::Head, start_slot, target_slot)) => {\n    \
+          \                // Range sync is in progress. If there is a backfill or\
+          \ custody backfill sync\n                    // in progress pause it."
+    - guard: IsNodeFullySynced
+      actions:
+      - UpdateSyncStatus
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon_node/lighthouse_network/src/types/globals.rs
+        function: is_syncing
+        lines:
+        - 154
+        - 156
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "pub fn is_syncing(&self) -> bool {\n        self.sync_state.read().is_syncing()\n\
+          \    }"
+  - id: regular_sync.process_sync_signature
+    label: Process Sync Committee Signature
+    category: committee
+    transitions:
+    - guard: IsSyncCommitteeMessageValid
+      actions:
+      - CacheUnaggregatedAttestation
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: add_to_naive_sync_aggregation_pool
+        lines:
+        - 2310
+        - 2361
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "pub fn add_to_naive_sync_aggregation_pool(\n        &self,\n   \
+          \     verified_sync_committee_message: VerifiedSyncCommitteeMessage,\n \
+          \   ) -> Result<VerifiedSyncCommitteeMessage, SyncCommitteeError> {"
+  - id: regular_sync.process_sync_contribution
+    label: Process Sync Committee Contribution
+    category: committee
+    transitions:
+    - guard: IsSyncCommitteeMessageValid
+      actions:
+      - ProcessSyncCommitteeContributions
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_sync_committee_contribution
+        lines:
+        - 1934
+        - 1986
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "pub fn process_sync_committee_contribution(\n        self: &Arc<Self>,\n\
+          \        message_id: MessageId,\n        peer_id: PeerId,"
+  - id: regular_sync.range_sync_fallback
+    label: Range Sync Fallback
+    category: network
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      next_state: regular_sync.remove_chain
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/range.rs
+        function: on_chain_removed
+        lines:
+        - 326
+        - 372
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "fn on_chain_removed(\n        &mut self,\n        chain: SyncingChain<T>,\n\
+          \        sync_type: RangeSyncType,\n        remove_reason: RemoveChain,"
+  - id: regular_sync.remove_chain
+    label: Remove Stalled Chain
+    category: network
+    transitions:
+    - guard: MaxPeerPenaltiesReached
+      actions:
+      - PenalizePeer
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/range.rs
+        function: on_chain_removed
+        lines:
+        - 326
+        - 372
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "if let RemoveChain::ChainFailed { blacklist, .. } = remove_reason\n\
+          \            && RangeSyncType::Finalized == sync_type\n            && blacklist"
+  - id: regular_sync.backfill_start
+    label: Start Backfill Sync
+    category: network
+    transitions:
+    - guard: HasEnoughPeersForSync
+      actions:
+      - BackfillHistoricalBlocks
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync/mod.rs
+        function: start
+        lines:
+        - 211
+        - 283
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "&& self.good_peers_on_sampling_subnets(self.to_be_downloaded, network)\n\
+          \                {\n                    // If there are peers to resume\
+          \ with, begin the resume."
+- id: checkpoint_sync
+  name: checkpoint_sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block, verifies state root against weak subjectivity checkpoint, initializes
+    fork-choice from anchor, syncs forward to head, then optionally backfills historical
+    blocks.
+  mode: sync
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Initialize Checkpoint Sync
+    category: state
+    transitions:
+    - guard: CheckpointIsWithinWSPeriod
+      actions:
+      - DownloadCheckpointState
+      next_state: checkpoint_sync.verify_wss
+      evidence: null
+    - guard: CheckpointSourceUnreachable
+      actions:
+      - ResetSyncChain
+      next_state: checkpoint_sync.failed
+      evidence: null
+  - id: checkpoint_sync.verify_wss
+    label: Verify Weak Subjectivity
+    category: state
+    transitions:
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - ResetSyncChain
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: verify_weak_subjectivity_checkpoint
+        lines:
+        - 6480
+        - 6530
+        is_production: true
+        line_verified: true
+        test_reason: Verifies weak subjectivity root vs finalized root and raises
+          an error state if mismatched.
+        excerpt: Verifying the configured weak subjectivity checkpoint
+    - guard: CheckpointIsWithinWSPeriod
+      actions:
+      - InitializeAnchorState
+      next_state: checkpoint_sync.prune_old_branches
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: check_block_against_weak_subjectivity_checkpoint
+        lines:
+        - 4087
+        - 4142
+        is_production: true
+        line_verified: true
+        test_reason: If validation passes, proceeds with initialization.
+        excerpt: fn check_block_against_weak_subjectivity_checkpoint
+  - id: checkpoint_sync.prune_old_branches
+    label: Prune Non-Checkpoint Branches
+    category: state
+    transitions:
+    - guard: StateRootIsAvailable
+      actions:
+      - PruneForkChoiceStore
+      next_state: checkpoint_sync.forward_sync
+      evidence:
+        file: beacon_node/beacon_chain/src/migrate.rs
+        function: prune_non_checkpoint_sync_committee_branches
+        lines:
+        - 820
+        - 858
+        is_production: true
+        line_verified: true
+        test_reason: Prunes older branches post-checkpoint initialization.
+        excerpt: fn prune_non_checkpoint_sync_committee_branches
+  - id: checkpoint_sync.forward_sync
+    label: Forward Sync to Head
+    category: state
+    transitions:
+    - guard: TargetHeadReached
+      actions:
+      - UpdateSyncStatus
+      - BackfillHistoricalBlocks
+      next_state: checkpoint_sync.backfill
+      evidence: null
+  - id: checkpoint_sync.backfill
+    label: Backfill Historical Data
+    category: state
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - SelectAlternatePeer
+      next_state: checkpoint_sync.backfill
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/range.rs
+        function: on_chain_removed
+        lines:
+        - 326
+        - 372
+        is_production: true
+        line_verified: true
+        test_reason: Handles failed sync chain (stall/error) and manages retry context.
+        excerpt: RangeSyncType::Finalized == sync_type
+    - guard: IsHistoricalSyncComplete
+      actions:
+      - UpdateSyncStatus
+      next_state: checkpoint_sync.success
+      evidence: null
+  - id: checkpoint_sync.success
+    label: Checkpoint Sync Completed
+    category: state
+    transitions: []
+  - id: checkpoint_sync.failed
+    label: Checkpoint Sync Failed
+    category: state
+    transitions: []
+- id: attestation_generate
+  name: attestation_generate
+  description: Workflow for generating, signing, and broadcasting a validator attestation.
+  mode: validator
+  initial_state: attestation_generate.initial
+  states:
+  - id: attestation_generate.initial
+    label: Initial State
+    category: initial
+    transitions:
+    - guard: AttesterDutyExists
+      actions:
+      - FetchAttesterDuties
+      next_state: attestation_generate.fetch_data
+      evidence:
+        file: validator_client/validator_services/src/duties_service.rs
+        function: build
+        lines:
+        - 374
+        - 397
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: "Ok(DutiesService {\n            attesters: Default::default(),\n\
+          \            proposers: Default::default(),"
+  - id: attestation_generate.fetch_data
+    label: Fetch Attestation Data
+    category: processing
+    transitions:
+    - guard: IsElectraForkActive
+      actions:
+      - RequestAttestationData
+      next_state: attestation_generate.format
+      evidence:
+        file: consensus/types/src/attestation.rs
+        function: from
+        lines:
+        - 527
+        - 532
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: "match attestation {\n            Attestation::Base(attestation)\
+          \ => Self::Base(attestation),\n            Attestation::Electra(attestation)\
+          \ => Self::Electra(attestation),\n        }"
+  - id: attestation_generate.format
+    label: Format and Sign Attestation
+    category: processing
+    transitions:
+    - guard: AttestationIsFromFutureSlot
+      actions: []
+      next_state: attestation_generate.complete
+      evidence:
+        file: validator_client/lighthouse_validator_store/src/lib.rs
+        function: sign_attestation
+        lines:
+        - 756
+        - 761
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: "if attestation.data().target.epoch > current_epoch {\n         \
+          \   return Err(Error::GreaterThanCurrentEpoch {\n                epoch:\
+          \ attestation.data().target.epoch,\n                current_epoch,\n   \
+          \         });\n        }"
+    - guard: AttestationIsNotSlashable
+      actions:
+      - SignAttestation
+      next_state: attestation_generate.publish
+      evidence:
+        file: validator_client/lighthouse_validator_store/src/lib.rs
+        function: sign_attestation
+        lines:
+        - 763
+        - 837
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: "// Get the signing method and check doppelganger protection.\n \
+          \       let signing_method = self.doppelganger_checked_signing_method(validator_pubkey)?;\n\
+          \n        // Checking for slashing conditions.\n        let signing_epoch\
+          \ = att"
+  - id: attestation_generate.publish
+    label: Publish Attestation
+    category: processing
+    transitions:
+    - guard: IsValidatorActive
+      actions:
+      - BroadcastAttestation
+      next_state: attestation_generate.complete
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 202
+        - 236
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: "pub fn process_gossip_attestation(\n        self: Arc<Self>,\n \
+          \       message_id: MessageId,"
+  - id: attestation_generate.complete
+    label: Complete State
+    category: terminal
+    transitions: []
+- id: block_generate
+  name: Block Generate
+  description: 'Validator block proposal: fetch proposer duties, retrieve state, trigger
+    EL payload building, assemble full beacon block with Deneb blob sidecars, sign,
+    and broadcast.'
+  mode: state_machine
+  initial_state: block_generate.initial
+  states:
+  - id: block_generate.initial
+    label: Initial State
+    category: initial
+    transitions:
+    - guard: ProposerDutyExists
+      actions:
+      - FetchProposerDuties
+      next_state: block_generate.retrieve_state
+      evidence: null
+  - id: block_generate.retrieve_state
+    label: Retrieve State
+    category: processing
+    transitions:
+    - guard: StateRootIsAvailable
+      actions:
+      - RetrieveStateForBlock
+      - ApplyBlockTransition
+      next_state: block_generate.build_payload
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5048
+        - 5179
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: pub async fn produce_block_on_state
+  - id: block_generate.build_payload
+    label: Build Execution Payload
+    category: processing
+    transitions:
+    - guard: BuilderApiIsHealthy
+      actions:
+      - TriggerPayloadBuild
+      - RequestBuilderBid
+      next_state: block_generate.evaluate_bid
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5048
+        - 5179
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: pub async fn produce_block_on_state
+  - id: block_generate.evaluate_bid
+    label: Evaluate Builder Bid
+    category: processing
+    transitions:
+    - guard: BuilderBidIsReceivedAndValid
+      actions:
+      - SelectMostProfitablePayload
+      next_state: block_generate.pack_block
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5048
+        - 5179
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: pub async fn produce_block_on_state
+    - guard: BuilderApiTimeout
+      actions:
+      - FallbackToLocalPayload
+      - RequestExecutionPayload
+      next_state: block_generate.pack_block
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5048
+        - 5179
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: pub async fn produce_block_on_state
+  - id: block_generate.pack_block
+    label: Pack Block and Blobs
+    category: processing
+    transitions:
+    - guard: IsDenebForkActive
+      actions:
+      - GenerateKzgCommitments
+      - AttachBlobSidecars
+      next_state: block_generate.sign_block
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5048
+        - 5179
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: pub async fn produce_block_on_state
+  - id: block_generate.sign_block
+    label: Sign Block
+    category: processing
+    transitions:
+    - guard: BlockIsNotSlashable
+      actions:
+      - SignBlock
+      next_state: block_generate.broadcast
+      evidence: null
+  - id: block_generate.broadcast
+    label: Broadcast
+    category: processing
+    transitions:
+    - guard: BeaconNodeIsReachable
+      actions:
+      - BroadcastBlock
+      - PublishBlobSidecars
+      next_state: block_generate.completed
+      evidence: null
+  - id: block_generate.completed
+    label: Completed State
+    category: final
+    transitions: []
+- id: aggregate
+  name: aggregate
+  description: Workflow for checking aggregator selection and aggregating collected
+    attestations into an AggregateAndProof message.
+  mode: aggregate
+  initial_state: aggregate.start
+  states:
+  - id: aggregate.start
+    label: Start Aggregation
+    category: active
+    transitions:
+    - guard: IsValidatorActive
+      actions:
+      - ComputeAggregatorSelectionProof
+      next_state: aggregate.check_selection
+      evidence: null
+  - id: aggregate.check_selection
+    label: Check Aggregator Selection
+    category: decision
+    transitions:
+    - guard: SelectedAsAggregator
+      actions:
+      - SubscribeToSubnet
+      next_state: aggregate.collecting
+      evidence: null
+  - id: aggregate.collecting
+    label: Collect Attestations
+    category: active
+    transitions:
+    - guard: AttestationDataIsEquivalentForAggregation
+      actions:
+      - CacheUnaggregatedAttestation
+      next_state: aggregate.collecting
+      evidence:
+        file: beacon_node/operation_pool/src/attestation_storage.rs
+        function: aggregate
+        lines:
+        - 186
+        - 198
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "pub fn aggregate(&mut self, other: &Self) -> bool {\n        match\
+          \ (self, other) {\n            (CompactIndexedAttestation::Base(this), CompactIndexedAttestation::Base(other))\
+          \ => {"
+    - guard: NoAttestationsCollected
+      actions:
+      - SkipEmptyAggregate
+      next_state: aggregate.done
+      evidence: null
+    - guard: HasSufficientAttestations
+      actions: []
+      next_state: aggregate.compute
+      evidence: null
+  - id: aggregate.compute
+    label: Compute Aggregate
+    category: active
+    transitions:
+    - guard: IsValidatorActive
+      actions:
+      - BroadcastAggregateAndProof
+      next_state: aggregate.done
+      evidence:
+        file: consensus/types/src/aggregate_and_proof.rs
+        function: aggregate
+        lines:
+        - 69
+        - 73
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "pub fn aggregate(self) -> AttestationRef<'a, E> {\n        map_aggregate_and_proof_ref_into_attestation_ref!(&'a\
+          \ _, self, |inner, cons| {\n            cons(&inner.aggregate)\n       \
+          \ })\n    }"
+  - id: aggregate.done
+    label: Done
+    category: terminal
+    transitions: []
+- id: execute_layer_relation
+  name: Execute Layer Relation
+  description: State machine representing the interaction between the Consensus Layer
+    and Execution Layer regarding new payloads.
+  mode: state_machine
+  initial_state: engine_api_communication
+  states:
+  - id: engine_api_communication
+    label: Engine API Communication
+    category: exec
+    transitions:
+    - guard: IsLocalPayloadReady
+      actions:
+      - SendNewPayloadV3WithBlobs
+      next_state: evaluating_payload_status
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/json_structures.rs
+        function: from
+        lines:
+        - 879
+        - 887
+        is_production: true
+        line_verified: false
+        test_reason: Snippet defines payload statuses.
+        excerpt: "fn from(e: PayloadStatusV1Status) -> Self {\n        match e {"
+  - id: evaluating_payload_status
+    label: Evaluating Payload Status
+    category: exec
+    transitions:
+    - guard: PayloadStatusIsValid
+      actions:
+      - UpdateForkChoiceState
+      next_state: payload_valid
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/json_structures.rs
+        function: from
+        lines:
+        - 879
+        - 887
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: PayloadStatusV1Status::Valid => JsonPayloadStatusV1Status::Valid
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlock
+      next_state: payload_invalid
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/json_structures.rs
+        function: from
+        lines:
+        - 879
+        - 887
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: PayloadStatusV1Status::Invalid => JsonPayloadStatusV1Status::Invalid
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - StartOptimisticSync
+      next_state: optimistic_syncing
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/json_structures.rs
+        function: from
+        lines:
+        - 879
+        - 887
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: PayloadStatusV1Status::Syncing => JsonPayloadStatusV1Status::Syncing
+    - guard: PayloadStatusIsAccepted
+      actions:
+      - UpdateSyncStatus
+      next_state: payload_accepted
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/json_structures.rs
+        function: from
+        lines:
+        - 879
+        - 887
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: PayloadStatusV1Status::Accepted => JsonPayloadStatusV1Status::Accepted
+  - id: payload_invalid
+    label: Payload Invalid
+    category: exec
+    transitions:
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - RollbackToLastValidAncestor
+      next_state: chain_reorganized
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/json_structures.rs
+        function: from
+        lines:
+        - 879
+        - 887
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: PayloadStatusV1Status::Invalid
+  - id: optimistic_syncing
+    label: Optimistic Syncing
+    category: mode
+    transitions:
+    - guard: OptimisticHeadTooDeep
+      actions:
+      - FallbackToRangeSync
+      next_state: sync_reset
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/json_structures.rs
+        function: from
+        lines:
+        - 879
+        - 887
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: PayloadStatusV1Status::Syncing
+    - guard: ExecutionPayloadIsMissing
+      actions:
+      - RequestExecutionPayload
+      next_state: streaming_payloads
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/json_structures.rs
+        function: from
+        lines:
+        - 879
+        - 887
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: PayloadStatusV1Status::Syncing
+  - id: streaming_payloads
+    label: Streaming Payloads
+    category: exec
+    transitions:
+    - guard: PayloadStatusIsValid
+      actions:
+      - UpdateSyncStatus
+      next_state: payload_valid
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/json_structures.rs
+        function: from
+        lines:
+        - 879
+        - 887
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: PayloadStatusV1Status::Valid
+  - id: payload_valid
+    label: Payload Valid Processing
+    category: exec
+    transitions:
+    - guard: ProposerDutyExists
+      actions:
+      - TriggerPayloadBuild
+      next_state: engine_api_communication
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/json_structures.rs
+        function: from
+        lines:
+        - 879
+        - 887
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: PayloadStatusV1Status::Valid
+  - id: payload_accepted
+    label: Payload Accepted
+    category: exec
+    transitions: []
+  - id: chain_reorganized
+    label: Chain Reorganized
+    category: fork
+    transitions: []
+  - id: sync_reset
+    label: Sync Reset Required
+    category: network
+    transitions: []
+generated_at: '2026-05-10T10:12:17.821641+00:00'
+_iteration: 4
+_workflow: execute_layer_relation

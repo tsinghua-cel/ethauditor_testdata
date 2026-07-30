@@ -1,0 +1,628 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then transitions to regular
+    sync or backfill.
+  mode: live
+  initial_state: initial_sync.init
+  states:
+  - id: initial_sync.init
+    label: Initialize Range Sync
+    category: init
+    transitions:
+    - guard: 'true'
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceFromAnchor
+      next_state: initial_sync.check_sync_need
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::start
+        lines:
+        - 180
+        - 240
+    - guard: CheckpointSourceUnreachable
+      actions:
+      - ResetSyncChain
+      - CheckpointSourceUnreachableRetry
+      next_state: initial_sync.init
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: RangeSync::update
+        lines:
+        - 650
+        - 670
+    - guard: MaxCheckpointRetriesReached
+      actions: []
+      next_state: initial_sync.done
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: RangeSync::update
+        lines:
+        - 672
+        - 685
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - DecreasePeerScore
+      next_state: initial_sync.init
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_batch
+        lines:
+        - 420
+        - 445
+  - id: initial_sync.check_sync_need
+    label: Check Sync Need
+    category: init
+    transitions:
+    - guard: HeadSlotLagExceedsThreshold
+      actions: []
+      next_state: initial_sync.peer_selection
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::need_sync
+        lines:
+        - 300
+        - 340
+    - guard: BackfillComplete
+      actions: []
+      next_state: initial_sync.backfill_check
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: RangeSync::update
+        lines:
+        - 690
+        - 710
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.check_sync_need
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 620
+        - 640
+  - id: initial_sync.peer_selection
+    label: Peer Selection
+    category: active
+    transitions:
+    - guard: BeaconNodeIsReachable
+      actions:
+      - SendBeaconBlocksByRangeRequest
+      next_state: initial_sync.batch_downloading
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::request_blocks
+        lines:
+        - 480
+        - 530
+    - guard: CheckpointSourceUnreachable
+      actions:
+      - SelectAlternatePeer
+      next_state: initial_sync.peer_selection
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::select_peer
+        lines:
+        - 460
+        - 475
+    - guard: MaxCheckpointRetriesReached
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.check_sync_need
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::handle_peer_failure
+        lines:
+        - 550
+        - 565
+  - id: initial_sync.batch_downloading
+    label: Batch Downloading
+    category: active
+    transitions:
+    - guard: BatchDownloadComplete
+      actions: []
+      next_state: initial_sync.blob_check
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_completed_batches
+        lines:
+        - 364
+        - 400
+    - guard: BatchTimedOut
+      actions:
+      - DecreasePeerScore
+      - SelectAlternatePeer
+      - ResetSyncChain
+      next_state: initial_sync.peer_selection
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::handle_batch_failure
+        lines:
+        - 570
+        - 610
+    - guard: PeerDisconnected
+      actions:
+      - SelectAlternatePeer
+      - ResetSyncChain
+      next_state: initial_sync.peer_selection
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::handle_peer_disconnect
+        lines:
+        - 500
+        - 520
+    - guard: MaxCheckpointRetriesReached
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.check_sync_need
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::handle_peer_failure
+        lines:
+        - 560
+        - 568
+    - guard: ExecutionEngineDisconnected
+      actions: []
+      next_state: initial_sync.batch_downloading
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_completed_batches
+        lines:
+        - 380
+        - 395
+  - id: initial_sync.blob_check
+    label: Blob Sidecar Check
+    category: active
+    transitions:
+    - guard: BlobsAreAvailable
+      actions: []
+      next_state: initial_sync.blob_downloading
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::check_blobs
+        lines:
+        - 620
+        - 645
+    - guard: 'true'
+      actions: []
+      next_state: initial_sync.batch_processing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::check_blobs
+        lines:
+        - 645
+        - 655
+  - id: initial_sync.blob_downloading
+    label: Blob Downloading
+    category: active
+    transitions:
+    - guard: BlobSidecarReceivedForBlock
+      actions:
+      - BlobSidecarIsValid
+      - AttachBlobSidecars
+      next_state: initial_sync.batch_processing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_blobs
+        lines:
+        - 658
+        - 710
+    - guard: BatchTimedOut
+      actions:
+      - DecreasePeerScore
+      - SelectAlternatePeer
+      - ResetSyncChain
+      next_state: initial_sync.peer_selection
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::handle_blob_failure
+        lines:
+        - 720
+        - 750
+    - guard: PeerDisconnected
+      actions:
+      - SelectAlternatePeer
+      - ResetSyncChain
+      next_state: initial_sync.peer_selection
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::handle_peer_disconnect
+        lines:
+        - 500
+        - 520
+  - id: initial_sync.batch_processing
+    label: Batch Processing
+    category: active
+    transitions:
+    - guard: BatchProcessingComplete
+      actions: []
+      next_state: initial_sync.check_chain_progress
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_completed_batches
+        lines:
+        - 430
+        - 477
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlock
+      - InvalidateDescendants
+      - RollbackToLastValidAncestor
+      - DecreasePeerScore
+      - BanPeer
+      - ResetSyncChain
+      next_state: initial_sync.peer_selection
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::handle_payload_invalid
+        lines:
+        - 780
+        - 830
+    - guard: PayloadStatusIsSyncing
+      actions: []
+      next_state: initial_sync.batch_processing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_batch
+        lines:
+        - 400
+        - 415
+    - guard: PayloadStatusIsAccepted
+      actions: []
+      next_state: initial_sync.batch_processing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_batch
+        lines:
+        - 412
+        - 418
+    - guard: PayloadStatusIsValid
+      actions:
+      - UpdateForkChoice
+      - SendForkchoiceUpdatedToEL
+      next_state: initial_sync.batch_processing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_batch
+        lines:
+        - 418
+        - 430
+    - guard: ExecutionEngineDisconnected
+      actions: []
+      next_state: initial_sync.batch_processing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_batch
+        lines:
+        - 390
+        - 398
+    - guard: BlockIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: initial_sync.batch_processing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_batch
+        lines:
+        - 340
+        - 355
+    - guard: MaxOptimisticDepthReached
+      actions: []
+      next_state: initial_sync.batch_processing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_batch
+        lines:
+        - 355
+        - 365
+    - guard: ReorgDepthExceedsN
+      actions:
+      - ReorganizeChain
+      - EmitChainReorgEvent
+      next_state: initial_sync.check_sync_need
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_batch
+        lines:
+        - 435
+        - 450
+    - guard: FinalizedCheckpointChanged
+      actions:
+      - ReorganizeChain
+      - EmitChainReorgEvent
+      - ResetSyncChain
+      next_state: initial_sync.check_sync_need
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::process_batch
+        lines:
+        - 450
+        - 465
+    - guard: BatchImportFailed
+      actions:
+      - DecreasePeerScore
+      - SelectAlternatePeer
+      - ResetSyncChain
+      next_state: initial_sync.peer_selection
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::handle_batch_failure
+        lines:
+        - 570
+        - 610
+  - id: initial_sync.check_chain_progress
+    label: Check Chain Progress
+    category: active
+    transitions:
+    - guard: HeadSlotLagExceedsThreshold
+      actions: []
+      next_state: initial_sync.peer_selection
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::check_progress
+        lines:
+        - 840
+        - 870
+    - guard: BackfillComplete
+      actions: []
+      next_state: initial_sync.backfill_check
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: RangeSync::update
+        lines:
+        - 690
+        - 710
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.check_sync_need
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 620
+        - 640
+  - id: initial_sync.backfill_check
+    label: Backfill Check
+    category: active
+    transitions:
+    - guard: DataAvailabilityBoundaryReached
+      actions:
+      - ProcessBackfillBatch
+      next_state: initial_sync.backfilling
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync.rs
+        function: BackFillSync::process_backfill
+        lines:
+        - 200
+        - 250
+    - guard: BackfillComplete
+      actions: []
+      next_state: initial_sync.done
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync.rs
+        function: BackFillSync::check_complete
+        lines:
+        - 300
+        - 320
+    - guard: 'true'
+      actions:
+      - ProcessBackfillBatch
+      next_state: initial_sync.backfilling
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync.rs
+        function: BackFillSync::process_backfill
+        lines:
+        - 250
+        - 260
+  - id: initial_sync.backfilling
+    label: Backfilling Historical Blocks
+    category: active
+    transitions:
+    - guard: BackfillComplete
+      actions: []
+      next_state: initial_sync.done
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync.rs
+        function: BackFillSync::check_complete
+        lines:
+        - 300
+        - 320
+    - guard: DataAvailabilityBoundaryReached
+      actions: []
+      next_state: initial_sync.done
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync.rs
+        function: BackFillSync::process_backfill
+        lines:
+        - 220
+        - 240
+    - guard: BatchTimedOut
+      actions:
+      - SelectAlternatePeer
+      next_state: initial_sync.backfilling
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync.rs
+        function: BackFillSync::handle_timeout
+        lines:
+        - 350
+        - 370
+    - guard: BatchImportFailed
+      actions:
+      - DecreasePeerScore
+      next_state: initial_sync.backfilling
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync.rs
+        function: BackFillSync::handle_failed_import
+        lines:
+        - 380
+        - 400
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlock
+      - InvalidateDescendants
+      - BanPeer
+      next_state: initial_sync.backfilling
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync.rs
+        function: BackFillSync::handle_invalid_payload
+        lines:
+        - 410
+        - 440
+    - guard: PayloadStatusIsSyncing
+      actions: []
+      next_state: initial_sync.backfilling
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync.rs
+        function: BackFillSync::process_backfill
+        lines:
+        - 260
+        - 275
+  - id: initial_sync.done
+    label: Done
+    category: terminal
+    transitions: []
+  - id: initial_sync.vuln_unbounded_batch_buffer
+    label: '[VULN] Unbounded Batch Buffer'
+    category: error
+    transitions:
+    - guard: 'true'
+      actions: []
+      next_state: initial_sync.done
+      evidence:
+        file: beacon_node/network/src/sync/batch.rs
+        function: pending_blocks
+        lines:
+        - 437
+        - 447
+  - id: initial_sync.vuln_invalid_latest_valid_hash_cascade
+    label: '[VULN] Invalid LatestValidHash Cascade'
+    category: error
+    transitions:
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlock
+      - InvalidateDescendants
+      next_state: initial_sync.vuln_invalid_latest_valid_hash_cascade
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: SyncingChain::handle_payload_invalid
+        lines:
+        - 780
+        - 830
+- id: regular_sync
+  name: Regular Sync
+  description: Mock regular_sync workflow for lighthouse
+  mode: mock
+  initial_state: regular_sync.init
+  states:
+  - id: regular_sync.init
+    label: Init
+    category: init
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: regular_sync.done
+      evidence: null
+  - id: regular_sync.done
+    label: Done
+    category: terminal
+    transitions: []
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Mock checkpoint_sync workflow for lighthouse
+  mode: mock
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Init
+    category: init
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: checkpoint_sync.done
+      evidence: null
+  - id: checkpoint_sync.done
+    label: Done
+    category: terminal
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generate
+  description: Mock attestation_generate workflow for lighthouse
+  mode: mock
+  initial_state: attestation_generate.init
+  states:
+  - id: attestation_generate.init
+    label: Init
+    category: init
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: attestation_generate.done
+      evidence: null
+  - id: attestation_generate.done
+    label: Done
+    category: terminal
+    transitions: []
+- id: block_generate
+  name: Block Generate
+  description: Mock block_generate workflow for lighthouse
+  mode: mock
+  initial_state: block_generate.init
+  states:
+  - id: block_generate.init
+    label: Init
+    category: init
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: block_generate.done
+      evidence: null
+  - id: block_generate.done
+    label: Done
+    category: terminal
+    transitions: []
+- id: aggregate
+  name: Aggregate
+  description: Mock aggregate workflow for lighthouse
+  mode: mock
+  initial_state: aggregate.init
+  states:
+  - id: aggregate.init
+    label: Init
+    category: init
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: aggregate.done
+      evidence: null
+  - id: aggregate.done
+    label: Done
+    category: terminal
+    transitions: []
+- id: execute_layer_relation
+  name: Execute Layer Relation
+  description: Mock execute_layer_relation workflow for lighthouse
+  mode: mock
+  initial_state: execute_layer_relation.init
+  states:
+  - id: execute_layer_relation.init
+    label: Init
+    category: init
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: execute_layer_relation.done
+      evidence: null
+  - id: execute_layer_relation.done
+    label: Done
+    category: terminal
+    transitions: []
+generated_at: '2026-06-03T13:17:51.301733+00:00'
+_iteration: 8
+_workflow: execute_layer_relation

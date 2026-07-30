@@ -1,0 +1,3507 @@
+workflows:
+- id: initial_sync
+  name: initial_sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: range_sync
+  initial_state: initial_sync.idle
+  states:
+  - id: initial_sync.idle
+    label: Idle — no sync active, monitoring peer status
+    category: initial
+    transitions:
+    - guard: SyncStart
+      actions:
+      - SelectSyncTarget
+      next_state: initial_sync.chain_init
+      evidence: null
+      scenario_ids:
+      - standard-sync-start
+      transition_type: normal
+    - guard: PeerStatusReceived
+      actions:
+      - SelectSyncTarget
+      next_state: initial_sync.chain_init
+      evidence: null
+      scenario_ids:
+      - peer-triggers-sync
+      transition_type: normal
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-idle
+      transition_type: error
+  - id: initial_sync.chain_init
+    label: Chain initialization — selecting sync target (Head or Finalized), creating
+      SyncingChain, computing start/end slots
+    category: processing
+    transitions:
+    - guard: FinalizedSyncAvailable
+      actions:
+      - CreateSyncChain
+      next_state: initial_sync.chain_init
+      evidence: null
+      scenario_ids:
+      - finalized-range-sync-selected
+      transition_type: boundary
+    - guard: HeadSyncAvailable
+      actions:
+      - CreateSyncChain
+      next_state: initial_sync.chain_init
+      evidence: null
+      scenario_ids:
+      - head-range-sync-selected
+      transition_type: normal
+    - guard: ChainTargetSelected
+      actions:
+      - CreateBatch
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - chain-created-successfully
+      transition_type: normal
+    - guard: reorgDetected_finalizedCheckpointChanged
+      actions:
+      - RecreateSyncChain
+      next_state: initial_sync.chain_init
+      evidence: null
+      scenario_ids:
+      - reorg-during-init
+      - sync_stall
+      - reorg_during_sync
+      transition_type: error
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-init
+      transition_type: error
+  - id: initial_sync.batch_dispatch
+    label: Batch dispatch — computing batch ranges (by epoch or by slot), assigning
+      batches to peers by range, pipelining requests
+    category: processing
+    transitions:
+    - guard: BatchRangeComputed
+      actions:
+      - AssignBatchToPeer
+      next_state: initial_sync.downloading
+      evidence: null
+      scenario_ids:
+      - batch-assigned-to-peer
+      transition_type: normal
+    - guard: LocalHead >= NetworkTarget
+      actions: []
+      next_state: initial_sync.sync_complete
+      evidence: null
+      scenario_ids:
+      - all-batches-done
+      transition_type: normal
+    - guard: InsufficientPeers
+      actions:
+      - EnterStallBackoff
+      next_state: initial_sync.stalled
+      evidence: null
+      scenario_ids:
+      - no-peers-available-stall
+      - sync_stall
+      transition_type: error
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-dispatch
+      transition_type: error
+  - id: initial_sync.downloading
+    label: Downloading — BeaconBlocksByRange RPC in progress, blocks streamed from
+      assigned peer
+    category: processing
+    transitions:
+    - guard: isDenebActive
+      actions:
+      - SendBlobSidecarsByRange
+      next_state: initial_sync.downloading_blobs
+      evidence: null
+      scenario_ids:
+      - deneb-active-fetch-blobs
+      transition_type: boundary
+    - guard: BlocksReceived
+      actions: []
+      next_state: initial_sync.batch_validation
+      evidence: null
+      scenario_ids:
+      - blocks-received-pre-deneb
+      transition_type: normal
+    - guard: fetchError
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - batch-timeout
+      transition_type: error
+    - guard: peerDisconnected
+      actions: []
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - peer-disconnected-during-fetch
+      transition_type: error
+    - guard: RpcError
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - rpc-error-during-fetch
+      transition_type: error
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-download
+      transition_type: error
+  - id: initial_sync.downloading_blobs
+    label: Downloading blobs — BlobSidecarsByRange RPC in progress (post-Deneb), blob
+      sidecars streamed alongside blocks
+    category: processing
+    transitions:
+    - guard: BlobsReceived
+      actions:
+      - AssembleBatchData
+      next_state: initial_sync.batch_validation
+      evidence: null
+      scenario_ids:
+      - blobs-received-ok
+      transition_type: normal
+    - guard: fetchError
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - blob-timeout
+      transition_type: error
+    - guard: BlobFetchError
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - peer-disconnected-during-blob-fetch
+      transition_type: error
+    - guard: RpcError
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - rpc-error-during-blob-fetch
+      transition_type: error
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-blob-download
+      transition_type: error
+  - id: initial_sync.batch_validation
+    label: Batch validation — BLS signature verification, state transition validation,
+      consensus checks, blob KZG verification
+    category: validation
+    transitions:
+    - guard: BlsValid && StateTransitionValid && ConsensusValid && ElAvailable &&
+        ElValid
+      actions:
+      - ConfirmElValid
+      next_state: initial_sync.batch_processing
+      evidence: null
+      scenario_ids:
+      - validation-passed-full-el
+      transition_type: normal
+    - guard: BlsValid && StateTransitionValid && ConsensusValid && (ElSyncing || (ElUnavailable
+        && OptimisticEnabled && Depth < MAX_OPTIMISTIC_DEPTH))
+      actions:
+      - EnableOptimisticImport
+      next_state: initial_sync.batch_processing
+      evidence: null
+      scenario_ids:
+      - validation-passed-optimistic
+      transition_type: normal
+    - guard: BlsSignatureInvalid
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - validation-failed-peer-penalized
+      transition_type: error
+    - guard: StateTransitionError
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.stalled
+      evidence: null
+      scenario_ids:
+      - too-many-validation-failures
+      - sync_stall
+      transition_type: error
+    - guard: ConsensusCheckFailed
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - consensus-check-failed-peer-penalized
+      transition_type: error
+    - guard: KzgVerificationFailed
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - kzg-verification-failed-peer-penalized
+      transition_type: error
+    - guard: reorgDetected_finalizedCheckpointChanged
+      actions:
+      - RecreateSyncChain
+      next_state: initial_sync.chain_init
+      evidence: null
+      scenario_ids:
+      - reorg-during-validation
+      - sync_stall
+      - reorg_during_sync
+      transition_type: error
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-validation
+      transition_type: error
+  - id: initial_sync.batch_processing
+    label: Batch processing — applying state transition to blocks, computing post-states,
+      preparing for fork-choice import
+    category: validation
+    transitions:
+    - guard: ProcessingComplete
+      actions: []
+      next_state: initial_sync.batch_import
+      evidence: null
+      scenario_ids:
+      - processing-complete
+      transition_type: normal
+    - guard: StateTransitionError
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - processing-failed-state-transition
+      - sync_stall
+      transition_type: error
+    - guard: ParentBlockUnknown
+      actions: []
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - parent-block-missing-retry
+      transition_type: error
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-processing
+      transition_type: error
+  - id: initial_sync.batch_import
+    label: Batch import — applying validated blocks to fork choice and advancing local
+      head
+    category: import
+    transitions:
+    - guard: ElSyncing || (ElUnavailable && OptimisticEnabled && Depth < MAX_OPTIMISTIC_DEPTH)
+      actions:
+      - ImportBatchOptimistic
+      next_state: initial_sync.optimistic_imported
+      evidence: null
+      scenario_ids:
+      - el-syncing-optimistic-import
+      transition_type: normal
+    - guard: ElAvailable && ElValid
+      actions:
+      - ImportBatchFullyVerified
+      - AdvanceChain
+      next_state: initial_sync.chain_advance
+      evidence: null
+      scenario_ids:
+      - el-valid-full-import
+      transition_type: normal
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-import
+      transition_type: error
+  - id: initial_sync.optimistic_imported
+    label: Optimistic import — blocks imported pending EL validation, sync continues
+      optimistically
+    category: import
+    transitions:
+    - guard: PreviousBatchValidated
+      actions:
+      - AdvanceChain
+      next_state: initial_sync.chain_advance
+      evidence: null
+      scenario_ids:
+      - optimistic-chain-advances
+      transition_type: normal
+    - guard: OptimisticDepthExceeded
+      actions: []
+      next_state: initial_sync.optimistic_blocked
+      evidence: null
+      scenario_ids:
+      - optimistic-depth-limit-hit
+      transition_type: boundary
+    - guard: ELValidationInvalid
+      actions:
+      - HandleOptimisticReorg
+      next_state: initial_sync.reorg_recovery
+      evidence: null
+      scenario_ids:
+      - el-returns-invalid
+      - reorg_during_sync
+      transition_type: error
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-optimistic
+      transition_type: error
+  - id: initial_sync.optimistic_blocked
+    label: Optimistic depth exceeded — waiting for EL to catch up before importing
+      more batches
+    category: stalled
+    transitions:
+    - guard: ElAvailable && ElValid
+      actions:
+      - ImportBatchFullyVerified
+      - AdvanceChain
+      next_state: initial_sync.chain_advance
+      evidence: null
+      scenario_ids:
+      - el-caught-up-resume
+      transition_type: normal
+    - guard: ELValidationInvalid
+      actions:
+      - HandleOptimisticReorg
+      next_state: initial_sync.reorg_recovery
+      evidence: null
+      scenario_ids:
+      - el-invalid-while-blocked
+      - reorg_during_sync
+      transition_type: error
+    - guard: StallDetected
+      actions:
+      - EnterStallBackoff
+      next_state: initial_sync.stalled
+      evidence: null
+      scenario_ids:
+      - el-stalled-too-long
+      - sync_stall
+      transition_type: error
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-while-optimistic-blocked
+      transition_type: error
+  - id: initial_sync.chain_advance
+    label: Chain advancement — fork choice updated, local head advanced, checking
+      for more batches or target reached
+    category: import
+    transitions:
+    - guard: TargetHeadReached
+      actions:
+      - SwitchToRegularSync
+      next_state: initial_sync.sync_complete
+      evidence: null
+      scenario_ids:
+      - target-head-reached
+      transition_type: normal
+    - guard: reorgDetected_finalizedCheckpointChanged
+      actions:
+      - RecreateSyncChain
+      next_state: initial_sync.chain_init
+      evidence: null
+      scenario_ids:
+      - reorg-during-advance
+      - sync_stall
+      - reorg_during_sync
+      transition_type: error
+    - guard: BatchRangeComputed
+      actions:
+      - CreateBatch
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - more-batches-needed
+      transition_type: normal
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-advance
+      transition_type: error
+  - id: initial_sync.stalled
+    label: Stalled — RangeSyncType::Stalled, backoff timer active, no batch dispatch
+      until recovery
+    category: stalled
+    transitions:
+    - guard: stallTimeoutExpired
+      actions: []
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - stall-backoff-expires
+      - sync_stall
+      transition_type: boundary
+    - guard: stallRecoveryPeersAvailable
+      actions: []
+      next_state: initial_sync.batch_dispatch
+      evidence: null
+      scenario_ids:
+      - new-peer-during-stall
+      - sync_stall
+      transition_type: normal
+    - guard: reorgDetected_finalizedCheckpointChanged
+      actions:
+      - RecreateSyncChain
+      next_state: initial_sync.chain_init
+      evidence: null
+      scenario_ids:
+      - new-checkpoint-during-stall
+      - sync_stall
+      - reorg_during_sync
+      transition_type: normal
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-stall
+      transition_type: error
+  - id: initial_sync.reorg_recovery
+    label: Reorg recovery — rebuilding sync chain after reorg or EL invalid result,
+      discarding invalid batches
+    category: recovery
+    transitions:
+    - guard: ChainTargetSelected
+      actions:
+      - RecreateSyncChain
+      next_state: initial_sync.chain_init
+      evidence: null
+      scenario_ids:
+      - reorg-recovery-success
+      transition_type: normal
+    - guard: StallDetected
+      actions:
+      - EnterStallBackoff
+      next_state: initial_sync.stalled
+      evidence: null
+      scenario_ids:
+      - reorg-recovery-stall
+      - sync_stall
+      transition_type: error
+    - guard: ShutdownRequested
+      actions:
+      - TerminateSync
+      next_state: initial_sync.terminated
+      evidence: null
+      scenario_ids:
+      - shutdown-during-reorg-recovery
+      transition_type: error
+  - id: initial_sync.sync_complete
+    label: Sync complete — transitioning to regular sync
+    category: terminal
+    transitions: []
+  - id: initial_sync.terminated
+    label: Terminated — sync shut down
+    category: terminal
+    transitions: []
+- id: regular_sync
+  name: Regular Sync (GossipSub Chain Following)
+  description: Maintains chain head via GossipSub subscriptions to beacon_block, beacon_attestation,
+    beacon_aggregate_and_proof, and blob_sidecar topics. Validates received messages
+    through gossip validation, routes to NetworkBeaconProcessor for block import with
+    fork-choice updates. Handles missing parents via BeaconBlocksByRoot RPC, falls
+    back to range sync when too far behind. Manages blob sidecars post-Deneb with
+    availability checks before import. Processes attestations and aggregates through
+    validation into the attestation pool. Handles chain reorgs and proposer boost
+    timing.
+  mode: continuous
+  initial_state: regular_sync.subscribed
+  states:
+  - id: regular_sync.subscribed
+    label: Subscribed to gossip topics (beacon_block, beacon_attestation, beacon_aggregate_and_proof,
+      blob_sidecar)
+    category: initial
+    transitions:
+    - guard: gossipsub_message_received[beacon_block]
+      actions:
+      - gossip_block_validation
+      next_state: regular_sync.gossip_block_validation
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: gossipsub_message_received[beacon_attestation]
+      actions:
+      - gossip_attestation_validation
+      next_state: regular_sync.attestation_received
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: gossipsub_message_received[beacon_aggregate_and_proof]
+      actions:
+      - gossip_aggregate_validation
+      next_state: regular_sync.aggregate_received
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: gossipsub_message_received[blob_sidecar]
+      actions:
+      - gossip_blob_sidecar_validation
+      next_state: regular_sync.blob_sidecar_validation
+      evidence: null
+      scenario_ids:
+      - post_deneb
+      transition_type: boundary
+    - guard: range_sync_required[peer_head_far_ahead_beyond_slot_import_tolerance]
+      actions:
+      - switch_to_range_sync
+      next_state: regular_sync.fallback_range_sync
+      evidence: null
+      scenario_ids:
+      - fallback
+      transition_type: normal
+    - guard: unknown_block_from_attestation_or_aggregate
+      actions:
+      - request_block_by_root
+      next_state: regular_sync.rpc_block_request
+      evidence: null
+      scenario_ids:
+      - unknown_block_request
+      transition_type: normal
+  - id: regular_sync.gossip_block_validation
+    label: Validating block gossip message (topic, slot, proposer, signature via GossipVerifiedBlock)
+    category: processing
+    transitions:
+    - guard: gossip_validation_passed[beacon_block]
+      actions:
+      - create_gossip_verified_block
+      - send_to_network_beacon_processor
+      next_state: regular_sync.block_received
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: gossip_validation_failed[invalid_topic]
+      actions:
+      - discard_gossip_message
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - invalid_topic
+      transition_type: error
+    - guard: gossip_validation_failed[invalid_signature]
+      actions:
+      - penalize_peer
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - invalid_gossip_sig
+      transition_type: error
+    - guard: gossip_validation_failed[block_from_future_slot]
+      actions:
+      - delay_block_for_future_slot
+      next_state: regular_sync.block_delayed
+      evidence: null
+      scenario_ids:
+      - future_slot
+      transition_type: normal
+    - guard: gossip_validation_failed[block_slot_too_old]
+      actions:
+      - discard_block
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - old_block
+      transition_type: boundary
+    - guard: gossip_validation_failed[invalid_proposer_index_or_skip]
+      actions:
+      - penalize_peer
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - invalid_proposer
+      transition_type: error
+  - id: regular_sync.block_received
+    label: GossipVerifiedBlock received by NetworkBeaconProcessor (should_import_block
+      check)
+    category: processing
+    transitions:
+    - guard: block_is_already_known[observed_block_set]
+      actions:
+      - discard_duplicate_block
+      next_state: regular_sync.block_discarded
+      evidence: null
+      scenario_ids:
+      - duplicate
+      transition_type: normal
+    - guard: block_is_from_future_slot
+      actions:
+      - delay_block_for_future_slot
+      next_state: regular_sync.block_delayed
+      evidence: null
+      scenario_ids:
+      - future_slot
+      transition_type: normal
+    - guard: parent_block_known
+      actions:
+      - validate_block_full
+      next_state: regular_sync.block_validating
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: parent_block_unknown
+      actions:
+      - request_parent_block_by_root
+      - register_unknown_parent_block
+      next_state: regular_sync.parent_lookup
+      evidence: null
+      scenario_ids:
+      - missing_parent
+      transition_type: normal
+  - id: regular_sync.block_delayed
+    label: Block delayed (future slot, waiting for slot arrival via delayed queue)
+    category: buffering
+    transitions:
+    - guard: current_slot_reached
+      actions:
+      - resume_block_processing
+      next_state: regular_sync.block_validating
+      evidence: null
+      scenario_ids:
+      - future_slot_resolved
+      transition_type: normal
+    - guard: block_timeout_expired
+      actions:
+      - discard_delayed_block
+      next_state: regular_sync.block_discarded
+      evidence: null
+      scenario_ids:
+      - future_slot_timeout
+      transition_type: error
+  - id: regular_sync.block_discarded
+    label: Block discarded (duplicate, expired, or old)
+    category: terminal
+    transitions:
+    - guard: always
+      actions: []
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - discard_return
+      transition_type: normal
+  - id: regular_sync.block_validating
+    label: Full block validation (state advance, signature, execution payload validation)
+    category: processing
+    transitions:
+    - guard: block_validation_passed[is_timely_block_within_4_seconds]
+      actions:
+      - apply_proposer_boost
+      - check_blob_availability
+      next_state: regular_sync.blob_availability_check
+      evidence: null
+      scenario_ids:
+      - proposer_boost
+      transition_type: boundary
+    - guard: block_validation_passed
+      actions:
+      - check_blob_availability
+      next_state: regular_sync.blob_availability_check
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: block_validation_failed[invalid_signature]
+      actions:
+      - report_peer_invalid_block
+      - penalize_peer
+      next_state: regular_sync.block_rejected
+      evidence: null
+      scenario_ids:
+      - invalid_block
+      transition_type: error
+    - guard: block_validation_failed[invalid_state_transition]
+      actions:
+      - report_peer_invalid_block
+      - penalize_peer
+      next_state: regular_sync.block_rejected
+      evidence: null
+      scenario_ids:
+      - invalid_state_transition
+      transition_type: error
+  - id: regular_sync.blob_availability_check
+    label: Checking blob sidecar availability (post-Deneb, BlobsAreAvailable on BeaconChain)
+    category: processing
+    transitions:
+    - guard: blobs_are_available
+      actions:
+      - import_block
+      next_state: regular_sync.block_importing
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: boundary
+    - guard: blobs_not_available
+      actions:
+      - request_missing_blobs_by_range
+      next_state: regular_sync.blob_lookup
+      evidence: null
+      scenario_ids:
+      - missing_blobs
+      transition_type: normal
+    - guard: pre_deneb_no_blobs_required
+      actions:
+      - import_block
+      next_state: regular_sync.block_importing
+      evidence: null
+      scenario_ids:
+      - pre_deneb
+      transition_type: boundary
+  - id: regular_sync.blob_lookup
+    label: Fetching missing blob sidecars via RPC (BlobSidecarsByRange)
+    category: processing
+    transitions:
+    - guard: blobs_retrieved_successfully
+      actions:
+      - import_block
+      next_state: regular_sync.block_importing
+      evidence: null
+      scenario_ids:
+      - blob_fetch_success
+      transition_type: normal
+    - guard: blob_lookup_failed[all_peers_exhausted]
+      actions:
+      - downscore_blob_peer
+      - discard_block
+      next_state: regular_sync.block_rejected
+      evidence: null
+      scenario_ids:
+      - blob_fetch_failure
+      transition_type: error
+    - guard: blob_lookup_timeout
+      actions:
+      - downscore_blob_peer
+      - discard_block
+      next_state: regular_sync.block_rejected
+      evidence: null
+      scenario_ids:
+      - blob_fetch_timeout
+      transition_type: error
+  - id: regular_sync.block_importing
+    label: Importing block into fork-choice via BeaconChain::process_block
+    category: processing
+    transitions:
+    - guard: block_imported_successfully
+      actions:
+      - update_fork_choice_on_block
+      next_state: regular_sync.fork_choice_updating
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: block_import_failed[parent_unknown]
+      actions:
+      - request_parent_block_by_root
+      next_state: regular_sync.parent_lookup
+      evidence: null
+      scenario_ids:
+      - late_parent_unknown
+      transition_type: error
+    - guard: block_import_failed[execution_engine_error]
+      actions:
+      - mark_block_optimistic_or_reject
+      next_state: regular_sync.execution_validation_failed
+      evidence: null
+      scenario_ids:
+      - el_error
+      transition_type: error
+    - guard: block_import_failed[invalid_payload]
+      actions:
+      - report_peer_invalid_block
+      - penalize_peer
+      next_state: regular_sync.block_rejected
+      evidence: null
+      scenario_ids:
+      - invalid_payload
+      transition_type: error
+  - id: regular_sync.execution_validation_failed
+    label: Execution engine validation failed (engine API returned error)
+    category: error
+    transitions:
+    - guard: engine_api_syncing_status
+      actions:
+      - mark_block_optimistic
+      next_state: regular_sync.optimistic_import
+      evidence: null
+      scenario_ids:
+      - el_syncing
+      transition_type: error
+    - guard: engine_api_invalid_status
+      actions:
+      - invalidate_block_chain
+      next_state: regular_sync.block_rejected
+      evidence: null
+      scenario_ids:
+      - el_invalid
+      transition_type: error
+    - guard: engine_api_timeout
+      actions:
+      - retry_engine_api_call
+      next_state: regular_sync.block_importing
+      evidence: null
+      scenario_ids:
+      - el_timeout
+      transition_type: error
+  - id: regular_sync.optimistic_import
+    label: Block imported optimistically (EL syncing, optimistic sync in progress)
+    category: processing
+    transitions:
+    - guard: optimistic_block_imported
+      actions:
+      - update_fork_choice_optimistic
+      next_state: regular_sync.fork_choice_updating
+      evidence: null
+      scenario_ids:
+      - optimistic_import
+      transition_type: normal
+    - guard: optimistic_depth_exceeded[max_optimistic_depth]
+      actions:
+      - halt_optimistic_import
+      - switch_to_range_sync
+      next_state: regular_sync.fallback_range_sync
+      evidence: null
+      scenario_ids:
+      - optimistic_depth_exceeded
+      transition_type: boundary
+  - id: regular_sync.fork_choice_updating
+    label: Updating fork-choice with new head (ForkChoice::on_block result processing)
+    category: processing
+    transitions:
+    - guard: fork_choice_updated[head_is_extension]
+      actions:
+      - update_chain_head
+      - process_buffered_attestations
+      next_state: regular_sync.attestation_processing
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: reorg_detected[head_changed_not_extension]
+      actions:
+      - reorganize_chain
+      next_state: regular_sync.chain_reorg
+      evidence: null
+      scenario_ids:
+      - reorg
+      transition_type: normal
+    - guard: fork_choice_error
+      actions:
+      - log_fork_choice_error
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - fc_error
+      transition_type: error
+    - guard: justified_checkpoint_updated[epoch_boundary]
+      actions:
+      - prune_old_attestations
+      - update_justified_checkpoint
+      next_state: regular_sync.checkpoint_updated
+      evidence: null
+      scenario_ids:
+      - epoch_boundary
+      transition_type: boundary
+  - id: regular_sync.checkpoint_updated
+    label: Justified/finalized checkpoint updated (persist to store)
+    category: processing
+    transitions:
+    - guard: checkpoint_persisted
+      actions: []
+      next_state: regular_sync.attestation_processing
+      evidence: null
+      scenario_ids:
+      - checkpoint_persisted
+      transition_type: normal
+    - guard: finalized_checkpoint_advanced[weak_subjectivity_check]
+      actions:
+      - verify_weak_subjectivity
+      next_state: regular_sync.attestation_processing
+      evidence: null
+      scenario_ids:
+      - ws_checkpoint
+      transition_type: boundary
+  - id: regular_sync.chain_reorg
+    label: Chain reorganization in progress (ReorgDetected event handling)
+    category: processing
+    transitions:
+    - guard: reorg_completed
+      actions:
+      - update_attestation_pool_for_reorg
+      - emit_reorg_event
+      next_state: regular_sync.attestation_processing
+      evidence: null
+      scenario_ids:
+      - reorg_completed
+      transition_type: normal
+    - guard: reorg_failed
+      actions:
+      - log_reorg_failure
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - reorg_failed
+      transition_type: error
+  - id: regular_sync.parent_lookup
+    label: Fetching missing parent block via BeaconBlocksByRoot RPC (ParentLookup)
+    category: processing
+    transitions:
+    - guard: parent_block_retrieved
+      actions:
+      - validate_parent_block
+      next_state: regular_sync.rpc_block_processing
+      evidence: null
+      scenario_ids:
+      - parent_found
+      transition_type: normal
+    - guard: parent_lookup_failed[all_peers_exhausted]
+      actions:
+      - downscore_parent_peer
+      - discard_orphaned_block
+      next_state: regular_sync.block_rejected
+      evidence: null
+      scenario_ids:
+      - parent_not_found
+      transition_type: error
+    - guard: parent_lookup_timeout
+      actions:
+      - downscore_parent_peer
+      - discard_orphaned_block
+      next_state: regular_sync.block_rejected
+      evidence: null
+      scenario_ids:
+      - parent_timeout
+      transition_type: error
+    - guard: parent_chain_too_long[max_parent_lookups_depth_exceeded]
+      actions:
+      - switch_to_range_sync
+      next_state: regular_sync.fallback_range_sync
+      evidence: null
+      scenario_ids:
+      - parent_chain_too_long
+      transition_type: boundary
+    - guard: parent_block_retrieved_but_also_missing_grandparent
+      actions:
+      - request_parent_block_by_root
+      next_state: regular_sync.parent_lookup
+      evidence: null
+      scenario_ids:
+      - recursive_parent_lookup
+      transition_type: normal
+  - id: regular_sync.rpc_block_processing
+    label: Processing block received from RPC (parent lookup response, import path)
+    category: processing
+    transitions:
+    - guard: rpc_block_valid
+      actions:
+      - import_rpc_block
+      next_state: regular_sync.block_importing
+      evidence: null
+      scenario_ids:
+      - rpc_block_valid
+      transition_type: normal
+    - guard: rpc_block_invalid
+      actions:
+      - downscore_rpc_peer
+      next_state: regular_sync.parent_lookup
+      evidence: null
+      scenario_ids:
+      - rpc_block_invalid
+      transition_type: error
+  - id: regular_sync.rpc_block_request
+    label: Requesting block by root (triggered by unknown block from attestation/aggregate)
+    category: processing
+    transitions:
+    - guard: rpc_block_received
+      actions:
+      - validate_rpc_block
+      next_state: regular_sync.block_validating
+      evidence: null
+      scenario_ids:
+      - rpc_block_received
+      transition_type: normal
+    - guard: rpc_block_request_failed
+      actions:
+      - downscore_peer
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - rpc_block_request_failed
+      transition_type: error
+  - id: regular_sync.attestation_received
+    label: Attestation received from gossipsub (process_gossip_attestation entry)
+    category: processing
+    transitions:
+    - guard: attestation_already_known[observed_attestations_set]
+      actions:
+      - discard_attestation
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - duplicate_attestation
+      transition_type: normal
+    - guard: referenced_block_known
+      actions:
+      - validate_attestation
+      next_state: regular_sync.attestation_validating
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: referenced_block_unknown
+      actions:
+      - buffer_attestation
+      - attempt_unknown_block_lookup
+      next_state: regular_sync.attestation_buffered
+      evidence: null
+      scenario_ids:
+      - unknown_block_attestation
+      transition_type: normal
+    - guard: attestation_too_old[outside_propagation_range]
+      actions:
+      - discard_attestation
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - old_attestation
+      transition_type: boundary
+  - id: regular_sync.attestation_buffered
+    label: Attestation buffered (waiting for referenced block to be imported)
+    category: buffering
+    transitions:
+    - guard: referenced_block_imported
+      actions:
+      - validate_attestation
+      next_state: regular_sync.attestation_validating
+      evidence: null
+      scenario_ids:
+      - block_imported_after_buffer
+      transition_type: normal
+    - guard: attestation_buffer_timeout
+      actions:
+      - discard_buffered_attestation
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - buffer_timeout
+      transition_type: error
+    - guard: buffer_capacity_exceeded
+      actions:
+      - evict_oldest_buffered_attestations
+      next_state: regular_sync.attestation_buffered
+      evidence: null
+      scenario_ids:
+      - buffer_full
+      transition_type: boundary
+  - id: regular_sync.attestation_validating
+    label: Validating attestation (signature, committee, slot, target epoch via ForkChoice)
+    category: processing
+    transitions:
+    - guard: attestation_valid
+      actions:
+      - add_to_attestation_pool
+      - apply_to_fork_choice
+      next_state: regular_sync.attestation_imported
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: attestation_invalid[bad_signature]
+      actions:
+      - penalize_peer
+      next_state: regular_sync.attestation_rejected
+      evidence: null
+      scenario_ids:
+      - invalid_attestation_sig
+      transition_type: error
+    - guard: attestation_invalid[invalid_committee]
+      actions:
+      - penalize_peer
+      next_state: regular_sync.attestation_rejected
+      evidence: null
+      scenario_ids:
+      - invalid_committee
+      transition_type: error
+    - guard: attestation_invalid[invalid_target_epoch]
+      actions:
+      - penalize_peer
+      next_state: regular_sync.attestation_rejected
+      evidence: null
+      scenario_ids:
+      - invalid_target_epoch
+      transition_type: error
+    - guard: attestation_invalid[invalid_head_slot_or_root]
+      actions:
+      - penalize_peer
+      next_state: regular_sync.attestation_rejected
+      evidence: null
+      scenario_ids:
+      - invalid_head
+      transition_type: error
+  - id: regular_sync.attestation_imported
+    label: Attestation imported to pool and applied to fork-choice
+    category: terminal
+    transitions:
+    - guard: always
+      actions: []
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - attestation_done
+      transition_type: normal
+  - id: regular_sync.attestation_rejected
+    label: Attestation rejected (invalid or peer penalized)
+    category: terminal
+    transitions:
+    - guard: always
+      actions: []
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - attestation_rejected_return
+      transition_type: normal
+  - id: regular_sync.attestation_processing
+    label: Processing buffered attestations after block import (drain buffered queue)
+    category: processing
+    transitions:
+    - guard: attestations_processed[queue_drained]
+      actions:
+      - update_fork_choice_weights
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: remaining_buffered_attestations
+      actions:
+      - continue_processing_buffer
+      next_state: regular_sync.attestation_processing
+      evidence: null
+      scenario_ids:
+      - more_attestations
+      transition_type: normal
+  - id: regular_sync.aggregate_received
+    label: Aggregate and proof received from gossipsub (process_gossip_aggregate_and_proof
+      entry)
+    category: processing
+    transitions:
+    - guard: aggregate_already_known[observed_aggregates_set]
+      actions:
+      - discard_duplicate_aggregate
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - duplicate_aggregate
+      transition_type: normal
+    - guard: aggregate_is_timely[within_aggregation_window]
+      actions:
+      - validate_aggregate_signature
+      next_state: regular_sync.aggregate_validating
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: boundary
+    - guard: aggregate_too_late[outside_aggregation_window]
+      actions:
+      - discard_aggregate
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - late_aggregate
+      transition_type: boundary
+    - guard: referenced_block_unknown
+      actions:
+      - buffer_aggregate
+      - attempt_unknown_block_lookup
+      next_state: regular_sync.attestation_buffered
+      evidence: null
+      scenario_ids:
+      - aggregate_unknown_block
+      transition_type: normal
+  - id: regular_sync.aggregate_validating
+    label: Validating aggregate attestation (signature, selection_proof, aggregator
+      index)
+    category: processing
+    transitions:
+    - guard: aggregate_valid
+      actions:
+      - add_aggregate_to_pool
+      - apply_aggregate_to_fork_choice
+      next_state: regular_sync.attestation_imported
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: aggregate_invalid[bad_signature]
+      actions:
+      - penalize_peer
+      next_state: regular_sync.attestation_rejected
+      evidence: null
+      scenario_ids:
+      - invalid_aggregate_sig
+      transition_type: error
+    - guard: aggregate_invalid[selection_proof_invalid]
+      actions:
+      - penalize_peer
+      next_state: regular_sync.attestation_rejected
+      evidence: null
+      scenario_ids:
+      - invalid_selection_proof
+      transition_type: error
+  - id: regular_sync.blob_sidecar_validation
+    label: Validating blob sidecar gossip (topic, slot, index, KZG proof, signature)
+    category: processing
+    transitions:
+    - guard: blob_sidecar_already_known[observed_blob_sidecars_set]
+      actions:
+      - discard_duplicate_blob
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - duplicate_blob
+      transition_type: normal
+    - guard: blob_sidecar_valid[signature_valid_kzg_valid]
+      actions:
+      - store_blob_sidecar
+      next_state: regular_sync.blob_stored
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: boundary
+    - guard: blob_sidecar_invalid[bad_signature]
+      actions:
+      - penalize_peer
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - invalid_blob_sig
+      transition_type: error
+    - guard: blob_sidecar_invalid[invalid_kzg_proof]
+      actions:
+      - penalize_peer
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - invalid_kzg
+      transition_type: error
+    - guard: blob_index_exceeds_max_blobs_per_block
+      actions:
+      - discard_blob_sidecar
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - blob_index_out_of_range
+      transition_type: boundary
+    - guard: blob_propagation_slot_range_exceeded
+      actions:
+      - discard_blob_sidecar
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - late_blob
+      transition_type: boundary
+  - id: regular_sync.blob_stored
+    label: Blob sidecar stored for pending block (mark available in blob cache)
+    category: processing
+    transitions:
+    - guard: corresponding_block_known
+      actions:
+      - mark_blobs_available
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - blob_for_known_block
+      transition_type: normal
+    - guard: corresponding_block_unknown
+      actions:
+      - buffer_blob_sidecar
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - blob_for_unknown_block
+      transition_type: normal
+    - guard: blob_data_availability_window_expired[4096_epochs]
+      actions:
+      - prune_blob_sidecar
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - blob_expired
+      transition_type: boundary
+  - id: regular_sync.block_rejected
+    label: Block rejected (invalid, unresolvable, or unimportable)
+    category: error
+    transitions:
+    - guard: always
+      actions: []
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - rejected_return
+      transition_type: normal
+  - id: regular_sync.fallback_range_sync
+    label: Falling back to range sync (too far behind, parent chain too long, or optimistic
+      depth exceeded)
+    category: processing
+    transitions:
+    - guard: range_sync_caught_up[head_near_our_tip_within_slot_import_tolerance]
+      actions:
+      - resume_regular_sync
+      next_state: regular_sync.subscribed
+      evidence: null
+      scenario_ids:
+      - range_sync_complete
+      transition_type: normal
+    - guard: range_sync_stalled[no_useful_peers]
+      actions:
+      - wait_for_useful_peers
+      next_state: regular_sync.fallback_range_sync
+      evidence: null
+      scenario_ids:
+      - range_sync_stalled
+      transition_type: error
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block, verifies state root against weak subjectivity checkpoint, initializes
+    fork-choice from anchor, syncs forward to head, then optionally backfills historical
+    blocks toward genesis.
+  mode: state_machine
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Initialize checkpoint sync configuration
+    category: initial
+    transitions:
+    - guard: CheckpointSourceUrlProvided
+      actions:
+      - ParseCheckpointSyncUrl
+      - DetermineEndpointType
+      next_state: checkpoint_sync.fetch_from_remote
+      evidence: null
+      scenario_ids:
+      - cs-happy-path
+      transition_type: normal
+    - guard: CheckpointStateFileProvided
+      actions:
+      - LoadStateFromFile
+      - LoadBlockFromFile
+      next_state: checkpoint_sync.local_load
+      evidence: null
+      scenario_ids:
+      - cs-local-checkpoint
+      transition_type: normal
+    - guard: NoCheckpointSourceConfigured
+      actions:
+      - SkipToGenesisSync
+      next_state: checkpoint_sync.forward_sync_handoff
+      evidence: null
+      scenario_ids:
+      - cs-no-checkpoint
+      transition_type: normal
+    - guard: InvalidCheckpointConfig
+      actions:
+      - LogConfigError
+      next_state: checkpoint_sync.init_failed
+      evidence: null
+      scenario_ids:
+      - cs-config-error
+      transition_type: error
+  - id: checkpoint_sync.local_load
+    label: Load checkpoint state and block from local files
+    category: processing
+    transitions:
+    - guard: LocalFilesValid
+      actions:
+      - DeserializeState
+      - DeserializeBlock
+      - VerifyStateBlockLinkage
+      next_state: checkpoint_sync.validate_checkpoint
+      evidence: null
+      scenario_ids:
+      - cs-local-checkpoint
+      transition_type: normal
+    - guard: LocalFileCorrupted
+      actions:
+      - LogFileError
+      next_state: checkpoint_sync.fetch_failed
+      evidence: null
+      scenario_ids:
+      - cs-local-corrupt
+      transition_type: error
+    - guard: StateBlockSlotMismatch
+      actions:
+      - LogMismatchError
+      next_state: checkpoint_sync.fetch_failed
+      evidence: null
+      scenario_ids:
+      - cs-local-mismatch
+      transition_type: error
+  - id: checkpoint_sync.fetch_from_remote
+    label: Fetch checkpoint state and block from remote checkpoint sync endpoint
+    category: processing
+    transitions:
+    - guard: EndpointIsRestApi
+      actions:
+      - FetchFinalizedCheckpoint
+      - FetchStateForCheckpoint
+      next_state: checkpoint_sync.fetch_block_for_state
+      evidence: null
+      scenario_ids:
+      - cs-remote-rest
+      transition_type: normal
+    - guard: EndpointIsBeaconNode
+      actions:
+      - FetchFinalizedCheckpointFromPeer
+      - FetchStateForCheckpoint
+      next_state: checkpoint_sync.fetch_block_for_state
+      evidence: null
+      scenario_ids:
+      - cs-remote-p2p
+      transition_type: normal
+    - guard: RemoteFetchError
+      actions:
+      - LogFetchError
+      - ReportPeer
+      next_state: checkpoint_sync.fetch_retry
+      evidence: null
+      scenario_ids:
+      - cs-fetch-error
+      transition_type: error
+    - guard: RemoteEndpointTimeout
+      actions:
+      - LogTimeout
+      next_state: checkpoint_sync.fetch_retry
+      evidence: null
+      scenario_ids:
+      - cs-fetch-timeout
+      transition_type: error
+    - guard: RemoteEndpointUnreachable
+      actions:
+      - LogUnreachable
+      next_state: checkpoint_sync.fetch_failed
+      evidence: null
+      scenario_ids:
+      - cs-fetch-unreachable
+      transition_type: error
+  - id: checkpoint_sync.fetch_retry
+    label: Retry checkpoint fetch with exponential backoff
+    category: error_recovery
+    transitions:
+    - guard: RetryLimitNotExceeded
+      actions:
+      - IncrementRetryCount
+      - BackoffWait
+      - RetryFetch
+      next_state: checkpoint_sync.fetch_from_remote
+      evidence: null
+      scenario_ids:
+      - cs-fetch-retry
+      transition_type: error
+    - guard: RetryLimitExceeded
+      actions:
+      - LogRetryExhausted
+      next_state: checkpoint_sync.fetch_failed
+      evidence: null
+      scenario_ids:
+      - cs-fetch-retry-exhausted
+      transition_type: error
+    - guard: FallbackSourceAvailable
+      actions:
+      - SwitchToFallbackSource
+      next_state: checkpoint_sync.fetch_from_remote
+      evidence: null
+      scenario_ids:
+      - cs-fetch-fallback
+      transition_type: error
+  - id: checkpoint_sync.fetch_block_for_state
+    label: Fetch block corresponding to checkpoint state
+    category: processing
+    transitions:
+    - guard: BlockFetchSucceeded
+      actions:
+      - DeserializeBlock
+      - VerifyStateBlockLinkage
+      next_state: checkpoint_sync.validate_checkpoint
+      evidence: null
+      scenario_ids:
+      - cs-happy-path
+      transition_type: normal
+    - guard: BlockFetchError
+      actions:
+      - LogBlockFetchError
+      next_state: checkpoint_sync.fetch_retry
+      evidence: null
+      scenario_ids:
+      - cs-block-fetch-error
+      transition_type: error
+    - guard: StateBlockRootMismatch
+      actions:
+      - LogRootMismatch
+      next_state: checkpoint_sync.fetch_failed
+      evidence: null
+      scenario_ids:
+      - cs-root-mismatch
+      transition_type: error
+  - id: checkpoint_sync.validate_checkpoint
+    label: Validate checkpoint state and block linkage before weak subjectivity check
+    category: validation
+    transitions:
+    - guard: CheckpointStructureValid
+      actions:
+      - VerifyStateRoot
+      - VerifyBlockRoot
+      - VerifyStateBlockConsistency
+      next_state: checkpoint_sync.validate_weak_subjectivity
+      evidence: null
+      scenario_ids:
+      - cs-happy-path
+      transition_type: normal
+    - guard: CheckpointStructureInvalid
+      actions:
+      - LogValidationError
+      next_state: checkpoint_sync.fetch_failed
+      evidence: null
+      scenario_ids:
+      - cs-checkpoint-invalid
+      transition_type: error
+  - id: checkpoint_sync.validate_weak_subjectivity
+    label: Validate checkpoint is within weak subjectivity period
+    category: validation
+    transitions:
+    - guard: WeakSubjectivityCheckPassed
+      actions:
+      - VerifyWithinWSPeriod
+      - VerifyFinalizedCheckpoint
+      next_state: checkpoint_sync.initialize_anchor
+      evidence: null
+      scenario_ids:
+      - cs-happy-path
+      transition_type: normal
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - LogWSCheckFailed
+      - AbortCheckpointSync
+      next_state: checkpoint_sync.ws_validation_failed
+      evidence: null
+      scenario_ids:
+      - cs-ws-failed
+      - checkpoint_ws_violation
+      transition_type: error
+    - guard: CheckpointTooOld
+      actions:
+      - LogCheckpointStale
+      next_state: checkpoint_sync.ws_validation_failed
+      evidence: null
+      scenario_ids:
+      - cs-ws-stale
+      - checkpoint_ws_violation
+      transition_type: boundary
+  - id: checkpoint_sync.ws_validation_failed
+    label: Weak subjectivity validation failed — checkpoint rejected
+    category: error
+    transitions:
+    - guard: FallbackCheckpointAvailable
+      actions:
+      - UseFallbackCheckpoint
+      next_state: checkpoint_sync.init
+      evidence: null
+      scenario_ids:
+      - cs-ws-fallback
+      transition_type: error
+    - guard: NoFallbackAvailable
+      actions:
+      - ShutdownWithError
+      next_state: checkpoint_sync.aborted
+      evidence: null
+      scenario_ids:
+      - cs-ws-abort
+      transition_type: error
+  - id: checkpoint_sync.initialize_anchor
+    label: Initialize beacon chain from anchor state and block
+    category: initialization
+    transitions:
+    - guard: AnchorStateValid
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceStore
+      - SetJustifiedCheckpoint
+      - SetFinalizedCheckpoint
+      - PersistAnchorData
+      next_state: checkpoint_sync.forward_sync_handoff
+      evidence: null
+      scenario_ids:
+      - cs-happy-path
+      transition_type: normal
+    - guard: AnchorInitializationError
+      actions:
+      - LogAnchorInitError
+      next_state: checkpoint_sync.fetch_failed
+      evidence: null
+      scenario_ids:
+      - cs-anchor-init-error
+      transition_type: error
+    - guard: ForkChoiceStoreInitError
+      actions:
+      - LogForkChoiceError
+      next_state: checkpoint_sync.fetch_failed
+      evidence: null
+      scenario_ids:
+      - cs-fc-init-error
+      transition_type: error
+  - id: checkpoint_sync.forward_sync_handoff
+    label: Hand off to range sync for forward sync from anchor to chain head
+    category: processing
+    transitions:
+    - guard: RangeSyncStarted
+      actions:
+      - InitializeRangeSync
+      - RequestForwardBatches
+      next_state: checkpoint_sync.forward_syncing
+      evidence: null
+      scenario_ids:
+      - cs-happy-path
+      transition_type: normal
+    - guard: AlreadyAtHead
+      actions:
+      - MarkSyncComplete
+      - EnableGossipSubscriptions
+      next_state: checkpoint_sync.backfill_start
+      evidence: null
+      scenario_ids:
+      - cs-already-at-head
+      transition_type: normal
+  - id: checkpoint_sync.forward_syncing
+    label: Forward sync — import blocks from anchor slot toward chain head
+    category: processing
+    transitions:
+    - guard: HeadReached
+      actions:
+      - MarkSyncComplete
+      - EnableGossipSubscriptions
+      - StartAttestationProduction
+      next_state: checkpoint_sync.backfill_start
+      evidence: null
+      scenario_ids:
+      - cs-happy-path
+      transition_type: normal
+    - guard: ForwardSyncProgress
+      actions:
+      - ProcessBatch
+      - ImportBlocks
+      next_state: checkpoint_sync.forward_syncing
+      evidence: null
+      scenario_ids:
+      - cs-sync-progress
+      transition_type: normal
+    - guard: ForwardSyncStalled
+      actions:
+      - LogSyncStall
+      - WaitForPeers
+      next_state: checkpoint_sync.forward_syncing
+      evidence: null
+      scenario_ids:
+      - cs-sync-stall
+      transition_type: error
+    - guard: ForwardBatchValidationFailed
+      actions:
+      - DownscorePeer
+      - DiscardBatch
+      - RequestRebatch
+      next_state: checkpoint_sync.forward_syncing
+      evidence: null
+      scenario_ids:
+      - cs-forward-batch-invalid
+      transition_type: error
+  - id: checkpoint_sync.backfill_start
+    label: Begin backfill sync toward genesis
+    category: processing
+    transitions:
+    - guard: BackfillEnabled
+      actions:
+      - InitializeBackfillSync
+      - SetBackfillTargetGenesis
+      - RequestHistoricalBatches
+      next_state: checkpoint_sync.backfill_syncing
+      evidence: null
+      scenario_ids:
+      - cs-backfill
+      transition_type: normal
+    - guard: BackfillDisabled
+      actions:
+      - SkipBackfill
+      next_state: checkpoint_sync.complete
+      evidence: null
+      scenario_ids:
+      - cs-no-backfill
+      transition_type: normal
+    - guard: AlreadyAtGenesis
+      actions:
+      - MarkBackfillComplete
+      next_state: checkpoint_sync.backfill_complete
+      evidence: null
+      scenario_ids:
+      - cs-at-genesis
+      transition_type: normal
+  - id: checkpoint_sync.backfill_syncing
+    label: Backfill historical blocks and blobs toward genesis
+    category: processing
+    transitions:
+    - guard: BackfillBatchReceived
+      actions:
+      - ValidateBatch
+      - ImportHistoricalBlocks
+      - ProcessNextBatch
+      next_state: checkpoint_sync.backfill_syncing
+      evidence: null
+      scenario_ids:
+      - cs-backfill-progress
+      transition_type: normal
+    - guard: GenesisReached
+      actions:
+      - MarkBackfillComplete
+      - PersistChainHistory
+      next_state: checkpoint_sync.backfill_complete
+      evidence: null
+      scenario_ids:
+      - cs-backfill-done
+      transition_type: normal
+    - guard: DenebActiveAndBlobsRequired
+      actions:
+      - FetchBlobSidecars
+      - ValidateBlobSidecars
+      next_state: checkpoint_sync.backfill_syncing
+      evidence: null
+      scenario_ids:
+      - cs-backfill-blobs
+      transition_type: boundary
+    - guard: BackfillBatchValidationFailed
+      actions:
+      - DownscorePeer
+      - DiscardBatch
+      - RequestRebatch
+      next_state: checkpoint_sync.backfill_syncing
+      evidence: null
+      scenario_ids:
+      - cs-backfill-invalid
+      transition_type: error
+    - guard: BackfillPeerDisconnected
+      actions:
+      - FindNewPeer
+      - ReissueBatchRequest
+      next_state: checkpoint_sync.backfill_syncing
+      evidence: null
+      scenario_ids:
+      - cs-backfill-peer-loss
+      transition_type: error
+    - guard: BlobSidecarFetchFailed
+      actions:
+      - DownscorePeer
+      - RetryBlobFetch
+      next_state: checkpoint_sync.backfill_syncing
+      evidence: null
+      scenario_ids:
+      - cs-blob-fetch-fail
+      transition_type: error
+    - guard: DataAvailabilityBoundaryReached
+      actions:
+      - CheckIfGenesisOrDABoundary
+      next_state: checkpoint_sync.backfill_complete
+      evidence: null
+      scenario_ids:
+      - cs-da-boundary
+      transition_type: boundary
+  - id: checkpoint_sync.backfill_complete
+    label: Backfill sync complete — reached genesis or data availability boundary
+    category: terminal
+    transitions:
+    - guard: BackfillFinished
+      actions:
+      - DisableBackfillSync
+      - LogBackfillComplete
+      next_state: checkpoint_sync.complete
+      evidence: null
+      scenario_ids:
+      - cs-backfill-done
+      transition_type: normal
+  - id: checkpoint_sync.complete
+    label: Checkpoint sync fully complete — node operational at head with historical
+      data
+    category: terminal
+    transitions: []
+  - id: checkpoint_sync.fetch_failed
+    label: Checkpoint fetch failed — unrecoverable
+    category: error
+    transitions:
+    - guard: FallbackSourceAvailable
+      actions:
+      - SwitchToFallbackSource
+      next_state: checkpoint_sync.init
+      evidence: null
+      scenario_ids:
+      - cs-fetch-fallback
+      transition_type: error
+    - guard: NoFallbackAvailable
+      actions:
+      - ShutdownWithError
+      next_state: checkpoint_sync.aborted
+      evidence: null
+      scenario_ids:
+      - cs-fetch-abort
+      transition_type: error
+  - id: checkpoint_sync.init_failed
+    label: Checkpoint sync initialization failed
+    category: error
+    transitions:
+    - guard: ConfigFixable
+      actions:
+      - WaitForConfigFix
+      next_state: checkpoint_sync.init
+      evidence: null
+      scenario_ids:
+      - cs-config-retry
+      transition_type: error
+    - guard: ConfigNotFixable
+      actions:
+      - ShutdownWithError
+      next_state: checkpoint_sync.aborted
+      evidence: null
+      scenario_ids:
+      - cs-config-abort
+      transition_type: error
+  - id: checkpoint_sync.aborted
+    label: Checkpoint sync aborted — fatal error
+    category: terminal
+    transitions: []
+- id: attestation_generate
+  name: Validator Attestation Generation
+  description: 'Validator attestation duty lifecycle: fetch committee assignment,
+    check target epoch staleness, subscribe to attestation subnet, wait until 1/3
+    into slot (4s), get attestation data (source/target/head), check slashing protection,
+    sign with BLS (fork-aware pre/post Electra format), publish attestation to subnet
+    via gossip.'
+  mode: event_driven
+  initial_state: attestation_generate.idle
+  states:
+  - id: attestation_generate.idle
+    label: Idle — waiting for attestation duty event from duty scheduler
+    category: initial
+    transitions:
+    - guard: DutyFetched
+      actions:
+      - FetchAttesterDuties
+      next_state: attestation_generate.duty_scheduled
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: DutyFetchFailed
+      actions:
+      - LogError
+      - SkipDuty
+      next_state: attestation_generate.duty_skipped
+      evidence: null
+      scenario_ids:
+      - api_failure
+      transition_type: error
+  - id: attestation_generate.duty_scheduled
+    label: Duty scheduled — committee assignment retrieved, checking target epoch
+      staleness
+    category: processing
+    transitions:
+    - guard: DutyIsStale
+      actions:
+      - SkipDuty
+      next_state: attestation_generate.duty_skipped_stale
+      evidence: null
+      scenario_ids:
+      - stale_duty
+      transition_type: boundary
+    - guard: DutyIsCurrent
+      actions:
+      - SubscribeToSubnet
+      next_state: attestation_generate.subnet_subscribed
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+  - id: attestation_generate.subnet_subscribed
+    label: Subscribed to attestation subnet for committee index, waiting for 1/3 slot
+      time
+    category: network
+    transitions:
+    - guard: SubnetSubscribeFailed
+      actions:
+      - LogError
+      next_state: attestation_generate.waiting_for_slot
+      evidence: null
+      scenario_ids:
+      - subnet_failure
+      transition_type: error
+    - guard: SubnetSubscribed
+      actions: []
+      next_state: attestation_generate.waiting_for_slot
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+  - id: attestation_generate.waiting_for_slot
+    label: Waiting until 1/3 into slot (4s attestation propagation delay) via slot
+      timer
+    category: processing
+    transitions:
+    - guard: SlotOneThirdReached
+      actions: []
+      next_state: attestation_generate.fetching_attestation_data
+      evidence: null
+      scenario_ids:
+      - happy_path
+      - timing_window
+      transition_type: boundary
+  - id: attestation_generate.fetching_attestation_data
+    label: Fetching attestation data (source/target/head) from beacon node via API
+    category: processing
+    transitions:
+    - guard: AttestationDataRetrieved
+      actions:
+      - FetchAttestationData
+      next_state: attestation_generate.attestation_data_received
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: AttestationDataFetchFailed
+      actions:
+      - RetryFetchAttestationData
+      next_state: attestation_generate.fetching_attestation_data_retry
+      evidence: null
+      scenario_ids:
+      - api_failure
+      transition_type: error
+  - id: attestation_generate.fetching_attestation_data_retry
+    label: Retrying attestation data fetch after transient API failure
+    category: processing
+    transitions:
+    - guard: AttestationDataRetrieved
+      actions:
+      - FetchAttestationData
+      next_state: attestation_generate.attestation_data_received
+      evidence: null
+      scenario_ids:
+      - api_failure
+      transition_type: normal
+    - guard: AttestationDataFetchRetriesExhausted
+      actions:
+      - LogError
+      - SkipDuty
+      next_state: attestation_generate.duty_skipped
+      evidence: null
+      scenario_ids:
+      - api_failure
+      transition_type: error
+  - id: attestation_generate.attestation_data_received
+    label: Attestation data received — validating source/target/head consistency before
+      slashing check
+    category: processing
+    transitions:
+    - guard: AttestationDataValid
+      actions: []
+      next_state: attestation_generate.slashing_check
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: AttestationDataInvalid
+      actions:
+      - LogError
+      - SkipDuty
+      next_state: attestation_generate.duty_skipped
+      evidence: null
+      scenario_ids:
+      - invalid_data
+      transition_type: error
+  - id: attestation_generate.slashing_check
+    label: Checking slashing protection database before signing
+    category: validation
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions:
+      - CheckSlashingProtection
+      next_state: attestation_generate.building_attestation
+      evidence: null
+      scenario_ids:
+      - happy_path
+      - slashing_safety
+      transition_type: normal
+    - guard: AttestationIsSlashable
+      actions:
+      - RecordSlashableAttempt
+      - SkipDuty
+      next_state: attestation_generate.duty_skipped_slashable
+      evidence: null
+      scenario_ids:
+      - slashing_conflict
+      transition_type: error
+  - id: attestation_generate.building_attestation
+    label: Building Attestation struct with committee index and aggregation bits —
+      fork-aware format selection (pre/post Electra, EIP-7549)
+    category: processing
+    transitions:
+    - guard: IsElectraActive
+      actions:
+      - BuildAttestationPostElectra
+      next_state: attestation_generate.signing
+      evidence: null
+      scenario_ids:
+      - happy_path_electra
+      - post_electra
+      transition_type: boundary
+    - guard: IsPreElectra
+      actions:
+      - BuildAttestationPreElectra
+      next_state: attestation_generate.signing
+      evidence: null
+      scenario_ids:
+      - happy_path_pre_electra
+      - pre_electra
+      transition_type: normal
+  - id: attestation_generate.signing
+    label: BLS signing attestation with validator key — fork-aware domain computation
+    category: cryptographic
+    transitions:
+    - guard: SignedSuccessfully
+      actions:
+      - SignAttestation
+      next_state: attestation_generate.publishing
+      evidence: null
+      scenario_ids:
+      - happy_path
+      - happy_path_electra
+      - happy_path_pre_electra
+      transition_type: normal
+    - guard: SigningFailed
+      actions:
+      - LogError
+      - SkipDuty
+      next_state: attestation_generate.duty_skipped
+      evidence: null
+      scenario_ids:
+      - signing_failure
+      transition_type: error
+  - id: attestation_generate.publishing
+    label: Publishing signed attestation to subnet via gossip
+    category: network
+    transitions:
+    - guard: PublishSucceeded
+      actions:
+      - PublishAttestation
+      next_state: attestation_generate.published
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: PublishFailed
+      actions:
+      - LogError
+      next_state: attestation_generate.publish_failed
+      evidence: null
+      scenario_ids:
+      - publish_failure
+      transition_type: error
+  - id: attestation_generate.published
+    label: Attestation published successfully — duty complete, returning to idle
+    category: terminal
+    transitions:
+    - guard: PublishedSuccessfully
+      actions: []
+      next_state: attestation_generate.idle
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+  - id: attestation_generate.publish_failed
+    label: Publish failed — attestation could not be gossiped, logging error and awaiting
+      next slot
+    category: error
+    transitions:
+    - guard: NextSlot
+      actions: []
+      next_state: attestation_generate.idle
+      evidence: null
+      scenario_ids:
+      - publish_failure
+      transition_type: error
+  - id: attestation_generate.duty_skipped
+    label: Duty skipped — API failure, retries exhausted, invalid data, or signing
+      failure, awaiting next slot
+    category: error
+    transitions:
+    - guard: NextSlot
+      actions: []
+      next_state: attestation_generate.idle
+      evidence: null
+      scenario_ids:
+      - api_failure
+      - invalid_data
+      - signing_failure
+      transition_type: error
+  - id: attestation_generate.duty_skipped_stale
+    label: Duty skipped — target epoch is stale, duty no longer relevant, awaiting
+      next slot
+    category: error
+    transitions:
+    - guard: NextSlot
+      actions: []
+      next_state: attestation_generate.idle
+      evidence: null
+      scenario_ids:
+      - stale_duty
+      transition_type: boundary
+  - id: attestation_generate.duty_skipped_slashable
+    label: Duty skipped — slashable attestation detected, refusing to sign
+    category: error
+    transitions:
+    - guard: NextSlot
+      actions: []
+      next_state: attestation_generate.idle
+      evidence: null
+      scenario_ids:
+      - slashing_conflict
+      transition_type: error
+- id: block_generate
+  name: Validator Block Proposal
+  description: 'Complete block production workflow: fetch proposer duties, check slot
+    validity and engine health, optionally fetch builder bid (MEV-boost) with circuit
+    breaker protection, call engine_forkchoiceUpdated with payload attributes (RANDAO),
+    call engine_getPayload, compare builder vs local payload values, assemble full
+    beacon block (attestations, deposits, slashings, voluntary exits, sync aggregate,
+    execution payload, blob KZG commitments), check slashing protection, sign, broadcast
+    block and blob sidecars.'
+  mode: validator
+  initial_state: block_generate.idle
+  states:
+  - id: block_generate.idle
+    label: Idle — waiting for slot tick
+    category: initial
+    transitions:
+    - guard: ProposerDutyReceived
+      actions:
+      - FetchProposerDuties
+      next_state: block_generate.fetch_proposer_duty
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: NoProposerDutyForSlot
+      actions: []
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - duplicate_slot_skip
+      transition_type: normal
+  - id: block_generate.fetch_proposer_duty
+    label: Fetch proposer duties from beacon node
+    category: duty_resolution
+    transitions:
+    - guard: ProposerDutyFetched
+      actions:
+      - PrepareBlockProduction
+      - ComputeForkVersion
+      next_state: block_generate.check_slot_timing
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: NOT ProposerDutyFetched
+      actions:
+      - LogError
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - not_proposer
+      transition_type: error
+  - id: block_generate.check_slot_timing
+    label: Check if slot is still within valid proposal window
+    category: timing_check
+    transitions:
+    - guard: SlotWithinProposalWindow
+      actions: []
+      next_state: block_generate.check_engine_health
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: SlotAlreadyExpired
+      actions:
+      - LogError
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - slot_expired
+      transition_type: error
+  - id: block_generate.check_engine_health
+    label: Check execution layer API availability
+    category: engine_api
+    transitions:
+    - guard: EngineApiAvailable
+      actions:
+      - CheckEngineApiHealth
+      next_state: block_generate.fork_choice_head
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: EngineApiUnavailable
+      actions:
+      - LogError
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - el_unavailable
+      transition_type: error
+  - id: block_generate.fork_choice_head
+    label: Retrieve fork-choice head as parent block
+    category: fork_choice
+    transitions:
+    - guard: ForkChoiceHeadValid
+      actions: []
+      next_state: block_generate.fetch_graffiti
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: NOT ForkChoiceHeadValid
+      actions:
+      - LogError
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - forkchoice_error
+      transition_type: error
+  - id: block_generate.fetch_graffiti
+    label: Fetch graffiti for block inclusion
+    category: block_preparation
+    transitions:
+    - guard: GraffitiFetched
+      actions:
+      - FetchGraffiti
+      next_state: block_generate.builder_circuit_breaker_check
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+  - id: block_generate.builder_circuit_breaker_check
+    label: Check if MEV-boost circuit breaker is tripped (consecutive builder failures)
+    category: circuit_breaker
+    transitions:
+    - guard: BuilderCircuitBreakerNotTripped
+      actions: []
+      next_state: block_generate.builder_api_check
+      evidence: null
+      scenario_ids:
+      - builder_enabled
+      transition_type: normal
+    - guard: BuilderCircuitBreakerTripped
+      actions:
+      - FallbackToLocalPayload
+      next_state: block_generate.engine_forkchoice_updated
+      evidence: null
+      scenario_ids:
+      - circuit_breaker_tripped
+      transition_type: error
+  - id: block_generate.builder_api_check
+    label: Check if Builder API is enabled and configured
+    category: builder_config
+    transitions:
+    - guard: BuilderApiEnabledAndConfigured
+      actions: []
+      next_state: block_generate.fetch_builder_bid
+      evidence: null
+      scenario_ids:
+      - builder_enabled
+      transition_type: normal
+    - guard: NOT BuilderApiEnabledAndConfigured
+      actions: []
+      next_state: block_generate.engine_forkchoice_updated
+      evidence: null
+      scenario_ids:
+      - builder_disabled
+      transition_type: normal
+  - id: block_generate.fetch_builder_bid
+    label: Fetch builder bid from MEV-boost relay
+    category: builder_api
+    transitions:
+    - guard: BuilderBidIsReceivedAndValid
+      actions:
+      - FetchBuilderBid
+      - ResetBuilderFailures
+      next_state: block_generate.validate_builder_bid
+      evidence: null
+      scenario_ids:
+      - builder_success
+      transition_type: normal
+    - guard: BuilderBidFetchFailedOrTimedOut
+      actions:
+      - IncrementBuilderFailures
+      - FallbackToLocalPayload
+      next_state: block_generate.engine_forkchoice_updated
+      evidence: null
+      scenario_ids:
+      - builder_failure_fallback
+      transition_type: error
+  - id: block_generate.validate_builder_bid
+    label: Validate builder bid signature and payload header
+    category: builder_api
+    transitions:
+    - guard: BuilderBidValid
+      actions:
+      - ValidateBuilderBid
+      next_state: block_generate.engine_forkchoice_updated
+      evidence: null
+      scenario_ids:
+      - builder_success
+      transition_type: normal
+    - guard: BuilderBidInvalid
+      actions:
+      - IncrementBuilderFailures
+      - FallbackToLocalPayload
+      next_state: block_generate.engine_forkchoice_updated
+      evidence: null
+      scenario_ids:
+      - builder_bid_invalid_fallback
+      transition_type: error
+  - id: block_generate.engine_forkchoice_updated
+    label: Generate RANDAO reveal, call engine_forkchoiceUpdated with payload attributes
+      (RANDAO, fee recipient, timestamp) to start EL payload building
+    category: engine_api
+    transitions:
+    - guard: EngineForkChoiceUpdatedSucceeded
+      actions:
+      - GenerateRandaoReveal
+      - CallEngineForkChoiceUpdated
+      next_state: block_generate.engine_get_payload
+      evidence: null
+      scenario_ids:
+      - happy_path
+      - builder_disabled
+      - builder_failure_fallback
+      - circuit_breaker_tripped
+      transition_type: normal
+    - guard: EngineForkChoiceUpdatedFailed
+      actions:
+      - LogError
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - fcu_failed
+      transition_type: error
+  - id: block_generate.engine_get_payload
+    label: Call engine_getPayload to retrieve built execution payload
+    category: engine_api
+    transitions:
+    - guard: EngineGetPayloadSucceeded AND BuilderBidIsReceivedAndValid
+      actions:
+      - CallEngineGetPayload
+      - ValidateEnginePayload
+      next_state: block_generate.compare_payloads
+      evidence: null
+      scenario_ids:
+      - builder_success
+      transition_type: normal
+    - guard: EngineGetPayloadSucceeded AND NOT BuilderBidIsReceivedAndValid
+      actions:
+      - CallEngineGetPayload
+      - ValidateEnginePayload
+      - AttachExecutionPayload
+      next_state: block_generate.collect_attestations
+      evidence: null
+      scenario_ids:
+      - happy_path
+      - builder_disabled
+      - builder_failure_fallback
+      - circuit_breaker_tripped
+      transition_type: normal
+    - guard: EngineGetPayloadTimedOutOrFailed
+      actions:
+      - LogError
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - getpayload_timeout
+      transition_type: error
+  - id: block_generate.compare_payloads
+    label: Compare builder bid value vs local payload value
+    category: builder_selection
+    transitions:
+    - guard: BuilderBidValueExceedsLocalPayload
+      actions:
+      - ComparePayloadValues
+      next_state: block_generate.builder_payload_selected
+      evidence: null
+      scenario_ids:
+      - builder_better
+      transition_type: normal
+    - guard: NOT BuilderBidValueExceedsLocalPayload
+      actions:
+      - ComparePayloadValues
+      - AttachExecutionPayload
+      next_state: block_generate.collect_attestations
+      evidence: null
+      scenario_ids:
+      - local_payload_better
+      transition_type: normal
+  - id: block_generate.builder_payload_selected
+    label: Builder bid selected as execution payload (higher value than local)
+    category: builder_selection
+    transitions:
+    - guard: ExecutionLayerPayloadReady
+      actions:
+      - AttachExecutionPayload
+      next_state: block_generate.collect_attestations
+      evidence: null
+      scenario_ids:
+      - builder_success
+      transition_type: normal
+  - id: block_generate.collect_attestations
+    label: Collect attestations for block inclusion from attestation pool
+    category: block_assembly
+    transitions:
+    - guard: AttestationsCollected
+      actions:
+      - CollectAttestations
+      next_state: block_generate.collect_deposits
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+  - id: block_generate.collect_deposits
+    label: Collect deposits from eth1 deposit cache for block inclusion
+    category: block_assembly
+    transitions:
+    - guard: DepositsCollected
+      actions:
+      - CollectDeposits
+      next_state: block_generate.collect_voluntary_exits
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+  - id: block_generate.collect_voluntary_exits
+    label: Collect voluntary exits from operations pool
+    category: block_assembly
+    transitions:
+    - guard: VoluntaryExitsIncluded
+      actions:
+      - CollectVoluntaryExits
+      next_state: block_generate.collect_slashings
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+  - id: block_generate.collect_slashings
+    label: Collect attester and proposer slashings from operations pool
+    category: block_assembly
+    transitions:
+    - guard: SlashingsIncluded
+      actions:
+      - CollectSlashings
+      next_state: block_generate.sync_aggregate_check
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+  - id: block_generate.sync_aggregate_check
+    label: Check if sync aggregate is required (post-Altair)
+    category: fork_boundary
+    transitions:
+    - guard: IsPostAltairFork
+      actions:
+      - AssembleSyncAggregate
+      next_state: block_generate.kzg_commitments_check
+      evidence: null
+      scenario_ids:
+      - post_altair
+      transition_type: boundary
+    - guard: NOT IsPostAltairFork
+      actions: []
+      next_state: block_generate.kzg_commitments_check
+      evidence: null
+      scenario_ids:
+      - phase0
+      transition_type: boundary
+  - id: block_generate.kzg_commitments_check
+    label: Check if blob KZG commitments are required (post-Deneb)
+    category: fork_boundary
+    transitions:
+    - guard: IsPostDenebFork
+      actions:
+      - GenerateKzgCommitments
+      next_state: block_generate.block_finalized_assembly
+      evidence: null
+      scenario_ids:
+      - post_deneb
+      transition_type: boundary
+    - guard: NOT IsPostDenebFork
+      actions: []
+      next_state: block_generate.block_finalized_assembly
+      evidence: null
+      scenario_ids:
+      - pre_deneb
+      transition_type: boundary
+  - id: block_generate.block_finalized_assembly
+    label: Finalize unsigned beacon block assembly
+    category: block_assembly
+    transitions:
+    - guard: BlockFullyAssembled
+      actions:
+      - AssembleFullBlock
+      next_state: block_generate.slashing_protection_check
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: BlockAssemblyFailed
+      actions:
+      - LogError
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - assembly_failure
+      transition_type: error
+  - id: block_generate.slashing_protection_check
+    label: Check slashing protection database before signing
+    category: slashing_protection
+    transitions:
+    - guard: BlockIsNotSlashable
+      actions:
+      - CheckSlashingProtection
+      next_state: block_generate.sign_block
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: BlockIsSlashable
+      actions:
+      - LogError
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - slashable_detected
+      transition_type: error
+  - id: block_generate.sign_block
+    label: Sign block with BLS and record to slashing DB
+    category: signature
+    transitions:
+    - guard: BlockSignatureValid
+      actions:
+      - SignBlock
+      - RecordSlashingProtection
+      next_state: block_generate.blob_sidecars_check
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: BlockSignatureFailed
+      actions:
+      - LogError
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - signature_failure
+      transition_type: error
+  - id: block_generate.blob_sidecars_check
+    label: Check if blob sidecars must be produced (post-Deneb)
+    category: fork_boundary
+    transitions:
+    - guard: IsPostDenebFork
+      actions:
+      - AttachBlobSidecars
+      next_state: block_generate.broadcast_block_and_blobs
+      evidence: null
+      scenario_ids:
+      - post_deneb
+      transition_type: boundary
+    - guard: NOT IsPostDenebFork
+      actions: []
+      next_state: block_generate.broadcast
+      evidence: null
+      scenario_ids:
+      - pre_deneb
+      transition_type: boundary
+  - id: block_generate.broadcast
+    label: Broadcast signed beacon block to gossip and beacon node (pre-Deneb)
+    category: broadcast
+    transitions:
+    - guard: BlockSubmitted
+      actions:
+      - SubmitBlockToBeaconNode
+      next_state: block_generate.complete
+      evidence: null
+      scenario_ids:
+      - happy_path_pre_deneb
+      transition_type: normal
+    - guard: BlockSubmitError
+      actions:
+      - LogError
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - broadcast_failure
+      transition_type: error
+  - id: block_generate.broadcast_block_and_blobs
+    label: Broadcast signed block and blob sidecars (post-Deneb)
+    category: broadcast
+    transitions:
+    - guard: BlobsBroadcast
+      actions:
+      - SubmitBlockToBeaconNode
+      - BroadcastBlobSidecars
+      next_state: block_generate.complete
+      evidence: null
+      scenario_ids:
+      - happy_path_post_deneb
+      transition_type: normal
+    - guard: NoBlobsToBroadcast
+      actions:
+      - SubmitBlockToBeaconNode
+      next_state: block_generate.complete
+      evidence: null
+      scenario_ids:
+      - no_blobs_post_deneb
+      transition_type: normal
+    - guard: BlobBroadcastError
+      actions:
+      - LogError
+      next_state: block_generate.slot_skipped
+      evidence: null
+      scenario_ids:
+      - broadcast_failure_post_deneb
+      transition_type: error
+  - id: block_generate.complete
+    label: Block proposal complete
+    category: terminal
+    transitions: []
+  - id: block_generate.slot_skipped
+    label: Slot skipped due to unrecoverable error
+    category: terminal_error
+    transitions: []
+- id: aggregate
+  name: Attestation Aggregation
+  description: 'Validator client attestation aggregation workflow: load attester duties,
+    compute slot signature for VRF-based aggregator selection via is_aggregator(committee_len,
+    slot_signature), subscribe to committee subnet, wait until 2/3 into slot (8s),
+    collect individual attestations from committee subnet gossip, verify attestation
+    data equivalence and deduplicate, construct AggregateAndProof with self-attestation
+    inclusion, sign with validator key, publish to beacon_aggregate_and_proof gossip
+    topic.'
+  mode: ''
+  initial_state: aggregate.idle
+  states:
+  - id: aggregate.idle
+    label: Idle — waiting for attester duty slot to arrive
+    category: initial
+    transitions:
+    - guard: DutyTypeIsAttestationAggregation
+      actions:
+      - loadAttestationDuties
+      next_state: aggregate.load_duties
+      evidence: null
+      scenario_ids:
+      - happy_path
+      transition_type: normal
+    - guard: SlotAlreadyPassed
+      actions: []
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - no_duty
+      transition_type: normal
+  - id: aggregate.load_duties
+    label: Load attester duties for the slot from beacon node
+    category: processing
+    transitions:
+    - guard: AttesterDutiesLoaded
+      actions:
+      - RetrieveSlotSignature
+      next_state: aggregate.aggregator_check
+      evidence: null
+      scenario_ids:
+      - duties_loaded
+      transition_type: normal
+    - guard: DutyLookupFailed
+      actions:
+      - LogDutyError
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - duty_lookup_error
+      transition_type: error
+  - id: aggregate.aggregator_check
+    label: Check VRF-based aggregator selection — sign selection_proof (slot), compute
+      is_aggregator(committee_len, slot_signature) via slot signature modulo committee
+      size
+    category: processing
+    transitions:
+    - guard: SelectedAsAggregator
+      actions:
+      - SubscribeToCommitteeSubnet
+      next_state: aggregate.subnet_wait
+      evidence: null
+      scenario_ids:
+      - selected_as_aggregator
+      transition_type: normal
+    - guard: NotSelectedAsAggregator
+      actions: []
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - not_selected
+      transition_type: normal
+    - guard: SlotSignatureRetrievalFailed
+      actions:
+      - LogSlotSignatureError
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - slot_signature_error
+      transition_type: error
+  - id: aggregate.subnet_wait
+    label: Subnet subscription active — waiting for 2/3 slot time (8s into slot) to
+      allow attestation propagation on committee subnet before collecting
+    category: processing
+    transitions:
+    - guard: TwoThirdsSlotTimeReached
+      actions: []
+      next_state: aggregate.collect_attestations
+      evidence: null
+      scenario_ids:
+      - timing_2_3_slot
+      transition_type: boundary
+    - guard: SubnetSubscriptionFailed
+      actions:
+      - LogSubscriptionError
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - subnet_subscription_error
+      transition_type: error
+    - guard: SlotTimeoutExpired
+      actions:
+      - LogTimeout
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - timeout
+      transition_type: error
+  - id: aggregate.collect_attestations
+    label: Collect individual attestations from committee subnet via attestation pool
+      / gossip — verify attestation data equivalence for aggregation, discard mismatches
+    category: processing
+    transitions:
+    - guard: MoreAttestationsArriving
+      actions:
+      - DeduplicateAttestations
+      - VerifyAttestationDataEquivalence
+      next_state: aggregate.collect_attestations
+      evidence: null
+      scenario_ids:
+      - continuous_collection
+      transition_type: normal
+    - guard: AttestationsAvailableWithDataEquivalence
+      actions:
+      - AggregateAttestationSignatures
+      next_state: aggregate.build_aggregate
+      evidence: null
+      scenario_ids:
+      - attestations_collected
+      transition_type: normal
+    - guard: NoAttestationsCollected
+      actions:
+      - LogEmptyAggregate
+      next_state: aggregate.skip_empty
+      evidence: null
+      scenario_ids:
+      - no_attestations
+      transition_type: normal
+    - guard: BeaconNodeRequestFailed
+      actions:
+      - LogBeaconNodeError
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - bn_request_error
+      transition_type: error
+  - id: aggregate.build_aggregate
+    label: Construct AggregateAndProof — aggregate attestation signatures, include
+      self-attestation if present, build proof with selection_proof (signed slot)
+    category: processing
+    transitions:
+    - guard: SelfAttestationPresent
+      actions:
+      - IncludeSelfAttestationInAggregate
+      next_state: aggregate.build_aggregate
+      evidence: null
+      scenario_ids:
+      - self_attestation_inclusion
+      transition_type: normal
+    - guard: AggregateAndProofConstructed
+      actions:
+      - SignAggregateAndProof
+      next_state: aggregate.sign
+      evidence: null
+      scenario_ids:
+      - proof_constructed
+      transition_type: normal
+    - guard: AggregationFailed
+      actions:
+      - LogAggregationError
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - aggregation_error
+      transition_type: error
+  - id: aggregate.sign
+    label: Sign AggregateAndProof with validator signing key via signing service —
+      produces signed AggregateAndProof
+    category: processing
+    transitions:
+    - guard: SigningSucceeded
+      actions:
+      - PublishSignedAggregateAndProof
+      next_state: aggregate.publish
+      evidence: null
+      scenario_ids:
+      - signed
+      transition_type: normal
+    - guard: SigningFailed
+      actions:
+      - LogSigningError
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - signing_error
+      transition_type: error
+  - id: aggregate.publish
+    label: Publish signed AggregateAndProof to beacon_aggregate_and_proof gossip topic
+    category: processing
+    transitions:
+    - guard: PublishSucceeded
+      actions: []
+      next_state: aggregate.complete
+      evidence: null
+      scenario_ids:
+      - published
+      transition_type: normal
+    - guard: PublishFailed
+      actions:
+      - LogPublishError
+      - RetryPublish
+      next_state: aggregate.publish
+      evidence: null
+      scenario_ids:
+      - publish_retry
+      transition_type: error
+    - guard: SlotExpiredDuringPublish
+      actions:
+      - LogSlotExpired
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - slot_expired
+      transition_type: boundary
+  - id: aggregate.skip_empty
+    label: Skip publishing — no attestations to aggregate, duty fulfilled with no
+      work needed
+    category: terminal
+    transitions:
+    - guard: PublishError
+      actions: []
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - skip_empty
+      transition_type: normal
+  - id: aggregate.complete
+    label: Aggregation duty complete for this slot — published AggregateAndProof to
+      gossip
+    category: terminal
+    transitions:
+    - guard: Published
+      actions: []
+      next_state: aggregate.idle
+      evidence: null
+      scenario_ids:
+      - next_slot
+      transition_type: normal
+- id: execute_layer_relation
+  name: Execute Layer Relation
+  description: 'CL↔EL coordination via Engine API: newPayload validation, forkchoiceUpdated
+    notifications, optimistic sync, INVALID cascade, payload building for proposals,
+    and engine reconnection handling.'
+  mode: state_machine
+  initial_state: el.idle
+  states:
+  - id: el.idle
+    label: 'Idle: awaiting EL interaction trigger'
+    category: initial
+    transitions:
+    - guard: NewBlockImported
+      actions:
+      - PrepareNewPayloadRequest
+      next_state: el.check_merge_status
+      evidence: null
+      scenario_ids:
+      - new_payload_validation
+      transition_type: normal
+    - guard: ForkChoiceSlotEvent
+      actions:
+      - PrepareForkChoiceUpdate
+      next_state: el.prepare_forkchoice_updated
+      evidence: null
+      scenario_ids:
+      - forkchoice_update
+      transition_type: normal
+    - guard: ProposerDutySlot
+      actions:
+      - PreparePayloadAttributes
+      next_state: el.prepare_forkchoice_updated
+      evidence: null
+      scenario_ids:
+      - payload_building
+      transition_type: normal
+  - id: el.check_merge_status
+    label: Checking merge/TTD status before sending to EL
+    category: decision
+    transitions:
+    - guard: MergeTransitionNotReached
+      actions:
+      - SkipExecutionLayerValidation
+      - ImportBlockWithoutPayload
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - pre_merge_import
+      transition_type: boundary
+    - guard: MergeTransitionReached
+      actions: []
+      next_state: el.prepare_new_payload
+      evidence: null
+      scenario_ids:
+      - new_payload_validation
+      transition_type: normal
+  - id: el.prepare_new_payload
+    label: Preparing engine_newPayload request (versioned by fork)
+    category: processing
+    transitions:
+    - guard: IsDenebActive
+      actions:
+      - ValidateBlobVersionedHashes
+      - AttachBlobVersionedHashes
+      - BuildNewPayloadV3Request
+      next_state: el.send_new_payload
+      evidence: null
+      scenario_ids:
+      - deneb_new_payload
+      transition_type: boundary
+    - guard: IsPreDeneb
+      actions:
+      - BuildNewPayloadRequest
+      next_state: el.send_new_payload
+      evidence: null
+      scenario_ids:
+      - pre_deneb_new_payload
+      transition_type: normal
+  - id: el.send_new_payload
+    label: Sending engine_newPayload to EL via JSON-RPC
+    category: processing
+    transitions:
+    - guard: EngineApiRequestSucceeds
+      actions:
+      - ParsePayloadStatus
+      next_state: el.await_payload_status
+      evidence: null
+      scenario_ids:
+      - new_payload_validation
+      transition_type: normal
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - LogEngineUnavailable
+      - ReturnSyncingStatus
+      next_state: el.engine_disconnected
+      evidence: null
+      scenario_ids:
+      - engine_disconnect
+      transition_type: error
+    - guard: EngineApiTimeout
+      actions:
+      - LogTimeout
+      - ReturnSyncingStatus
+      next_state: el.engine_timeout
+      evidence: null
+      scenario_ids:
+      - engine_timeout
+      transition_type: error
+  - id: el.await_payload_status
+    label: Received PayloadStatus from EL, dispatching on status enum
+    category: decision
+    transitions:
+    - guard: PayloadStatusValid
+      actions:
+      - MarkBlockFullyValidated
+      next_state: el.payload_valid
+      evidence: null
+      scenario_ids:
+      - valid_payload
+      transition_type: normal
+    - guard: PayloadStatusInvalid
+      actions:
+      - ExtractLatestValidHash
+      next_state: el.payload_invalid
+      evidence: null
+      scenario_ids:
+      - invalid_payload
+      transition_type: error
+    - guard: PayloadStatusSyncing
+      actions:
+      - MarkBlockOptimistic
+      next_state: el.payload_syncing
+      evidence: null
+      scenario_ids:
+      - optimistic_sync
+      transition_type: normal
+    - guard: PayloadStatusAccepted
+      actions:
+      - MarkBlockOptimistic
+      next_state: el.payload_accepted
+      evidence: null
+      scenario_ids:
+      - accepted_payload
+      transition_type: normal
+    - guard: PayloadStatusInvalidBlockHash
+      actions:
+      - ExtractLatestValidHash
+      next_state: el.payload_invalid_block_hash
+      evidence: null
+      scenario_ids:
+      - invalid_block_hash
+      transition_type: error
+  - id: el.payload_valid
+    label: 'Payload VALID: block fully validated, proceed with import'
+    category: success
+    transitions:
+    - guard: BlockImportComplete
+      actions: []
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - valid_payload
+      transition_type: normal
+    - guard: WasOptimisticallyImported
+      actions:
+      - RevalidateDescendants
+      - MarkOptimisticBlocksValid
+      next_state: el.revalidate_optimistic_chain
+      evidence: null
+      scenario_ids:
+      - optimistic_revalidation
+      transition_type: normal
+  - id: el.payload_invalid
+    label: 'Payload INVALID: examine latestValidHash for cascade'
+    category: error
+    transitions:
+    - guard: LatestValidHashKnown
+      actions:
+      - InvalidateDescendants
+      - RollbackForkChoice
+      - ReportInvalidBlock
+      next_state: el.invalidate_cascade
+      evidence: null
+      scenario_ids:
+      - invalid_cascade
+      transition_type: error
+    - guard: LatestValidHashUnknown
+      actions:
+      - InvalidateBlockOnly
+      - ReportInvalidBlock
+      next_state: el.invalidate_block_only
+      evidence: null
+      scenario_ids:
+      - invalid_no_lvh
+      transition_type: error
+    - guard: LatestValidHashPointsToKnownValidBlock
+      actions:
+      - InvalidateDescendants
+      - RollbackForkChoiceToLatestValid
+      next_state: el.invalidate_cascade
+      evidence: null
+      scenario_ids:
+      - invalid_rollback_to_valid
+      transition_type: error
+  - id: el.payload_invalid_block_hash
+    label: 'Payload INVALID_BLOCK_HASH: block hash mismatch, block is invalid'
+    category: error
+    transitions:
+    - guard: InvalidBlockHashProcessed
+      actions:
+      - InvalidateBlockOnly
+      - ReportInvalidBlock
+      next_state: el.invalidate_block_only
+      evidence: null
+      scenario_ids:
+      - invalid_block_hash
+      transition_type: error
+  - id: el.invalidate_cascade
+    label: 'Cascading invalidation: invalidate block and all optimistic descendants'
+    category: error
+    transitions:
+    - guard: CascadeComplete
+      actions:
+      - UpdateForkChoiceStore
+      - NotifyForkChoiceOfInvalid
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - invalid_cascade
+      transition_type: error
+  - id: el.invalidate_block_only
+    label: Invalidating single block without cascade (no latestValidHash)
+    category: error
+    transitions:
+    - guard: InvalidationComplete
+      actions:
+      - UpdateForkChoiceStore
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - invalid_no_lvh
+      transition_type: error
+  - id: el.payload_syncing
+    label: 'EL syncing: import block optimistically, check depth limit'
+    category: processing
+    transitions:
+    - guard: MaxOptimisticDepthNotReached
+      actions:
+      - ImportBlockOptimistic
+      - RecordOptimisticBlock
+      next_state: el.optimistic_imported
+      evidence: null
+      scenario_ids:
+      - optimistic_sync
+      transition_type: boundary
+    - guard: MaxOptimisticDepthReached
+      actions:
+      - RejectBlockSyncing
+      - LogOptimisticDepthExceeded
+      next_state: el.optimistic_depth_exceeded
+      evidence: null
+      scenario_ids:
+      - optimistic_depth_limit
+      transition_type: boundary
+  - id: el.payload_accepted
+    label: 'EL ACCEPTED: payload accepted but not yet validated, import optimistically'
+    category: processing
+    transitions:
+    - guard: MaxOptimisticDepthNotReached
+      actions:
+      - ImportBlockOptimistic
+      - RecordOptimisticBlock
+      next_state: el.optimistic_imported
+      evidence: null
+      scenario_ids:
+      - accepted_payload
+      transition_type: boundary
+    - guard: MaxOptimisticDepthReached
+      actions:
+      - RejectBlockSyncing
+      - LogOptimisticDepthExceeded
+      next_state: el.optimistic_depth_exceeded
+      evidence: null
+      scenario_ids:
+      - accepted_depth_limit
+      transition_type: boundary
+  - id: el.optimistic_imported
+    label: Block imported optimistically, awaiting eventual validation
+    category: optimistic
+    transitions:
+    - guard: SubsequentPayloadValid
+      actions:
+      - RevalidateOptimisticChain
+      next_state: el.revalidate_optimistic_chain
+      evidence: null
+      scenario_ids:
+      - optimistic_revalidation
+      transition_type: normal
+    - guard: SubsequentPayloadInvalid
+      actions:
+      - InvalidateDescendants
+      - RollbackForkChoice
+      next_state: el.invalidate_cascade
+      evidence: null
+      scenario_ids:
+      - optimistic_invalidated
+      transition_type: error
+    - guard: PayloadStatusIsStale
+      actions:
+      - LogStaleStatus
+      - RetryPayloadValidation
+      next_state: el.send_new_payload
+      evidence: null
+      scenario_ids:
+      - stale_payload
+      transition_type: error
+  - id: el.optimistic_depth_exceeded
+    label: 'Max optimistic depth reached: cannot import more optimistic blocks'
+    category: boundary
+    transitions:
+    - guard: BlockImportRejected
+      actions: []
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - optimistic_depth_limit
+      transition_type: boundary
+  - id: el.revalidate_optimistic_chain
+    label: Revalidating previously-optimistic blocks now that EL is caught up
+    category: processing
+    transitions:
+    - guard: AllOptimisticBlocksValid
+      actions:
+      - MarkOptimisticBlocksValid
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - optimistic_revalidation
+      transition_type: normal
+    - guard: OptimisticBlockFoundInvalid
+      actions:
+      - InvalidateDescendants
+      - RollbackForkChoice
+      next_state: el.invalidate_cascade
+      evidence: null
+      scenario_ids:
+      - optimistic_revalidation_invalid
+      transition_type: error
+  - id: el.prepare_forkchoice_updated
+    label: Preparing engine_forkchoiceUpdated request with head/safe/finalized
+    category: processing
+    transitions:
+    - guard: HasProposerDutyNextSlot
+      actions:
+      - BuildPayloadAttributes
+      - AttachPayloadAttributes
+      next_state: el.send_forkchoice_updated
+      evidence: null
+      scenario_ids:
+      - payload_building
+      transition_type: normal
+    - guard: NoProposerDuty
+      actions:
+      - BuildForkChoiceUpdateWithoutAttributes
+      next_state: el.send_forkchoice_updated
+      evidence: null
+      scenario_ids:
+      - forkchoice_update
+      transition_type: normal
+  - id: el.send_forkchoice_updated
+    label: Sending engine_forkchoiceUpdated to EL
+    category: processing
+    transitions:
+    - guard: EngineApiRequestSucceeds
+      actions:
+      - ParseForkChoiceResponse
+      next_state: el.forkchoice_response
+      evidence: null
+      scenario_ids:
+      - forkchoice_update
+      transition_type: normal
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - LogEngineUnavailable
+      next_state: el.engine_disconnected
+      evidence: null
+      scenario_ids:
+      - engine_disconnect
+      transition_type: error
+    - guard: EngineApiTimeout
+      actions:
+      - LogTimeout
+      next_state: el.engine_timeout
+      evidence: null
+      scenario_ids:
+      - engine_timeout
+      transition_type: error
+    - guard: ForkChoiceUpdatePreMergeNotReady
+      actions:
+      - LogPreMergeNotReady
+      - ReturnSyncingStatus
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - fcu_pre_merge_not_ready
+      transition_type: boundary
+  - id: el.forkchoice_response
+    label: Received forkchoiceUpdated response from EL
+    category: decision
+    transitions:
+    - guard: ForkChoiceUpdated
+      actions:
+      - ConfirmHeadUpdate
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - forkchoice_update
+      transition_type: normal
+    - guard: PayloadAttributesPresent
+      actions:
+      - CachePayloadId
+      next_state: el.payload_id_cached
+      evidence: null
+      scenario_ids:
+      - payload_building
+      transition_type: normal
+    - guard: PayloadAttributesError
+      actions:
+      - LogPayloadAttributesError
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - payload_attributes_error
+      transition_type: error
+    - guard: ForkChoiceUpdateFailed
+      actions:
+      - LogFcUError
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - fcu_error
+      transition_type: error
+  - id: el.payload_id_cached
+    label: Payload ID cached for proposer, awaiting proposal slot
+    category: processing
+    transitions:
+    - guard: ProposalSlotReached
+      actions:
+      - RequestPayloadByPayloadId
+      - BuildBlockFromPayload
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - payload_building
+      transition_type: normal
+    - guard: PayloadIdExpired
+      actions:
+      - DiscardCachedPayloadId
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - payload_id_expired
+      transition_type: boundary
+  - id: el.engine_disconnected
+    label: Engine API connection lost, entering retry/backoff
+    category: error
+    transitions:
+    - guard: BackoffTimerExpired
+      actions:
+      - RetryEngineConnection
+      next_state: el.send_new_payload
+      evidence: null
+      scenario_ids:
+      - engine_reconnect
+      transition_type: normal
+    - guard: EngineOfflineDuringSlot
+      actions:
+      - SkipBlockImport
+      - LogEngineOffline
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - engine_offline_skip
+      transition_type: error
+    - guard: EngineReconnected
+      actions:
+      - ResendPendingRequest
+      next_state: el.send_new_payload
+      evidence: null
+      scenario_ids:
+      - engine_reconnect
+      transition_type: normal
+  - id: el.engine_timeout
+    label: Engine API request timed out
+    category: error
+    transitions:
+    - guard: RetryAvailable
+      actions:
+      - RetryEngineApiRequest
+      next_state: el.send_new_payload
+      evidence: null
+      scenario_ids:
+      - engine_timeout_retry
+      transition_type: normal
+    - guard: NoRetryRemaining
+      actions:
+      - ReturnSyncingStatus
+      - LogTimeoutExhausted
+      next_state: el.idle
+      evidence: null
+      scenario_ids:
+      - engine_timeout_exhausted
+      transition_type: error
+generated_at: '2026-07-26T18:41:13.175987+00:00'
+_iteration: 4
+_workflow: execute_layer_relation

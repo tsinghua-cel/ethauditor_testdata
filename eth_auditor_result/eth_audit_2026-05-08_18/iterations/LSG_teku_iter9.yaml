@@ -1,0 +1,980 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: automatic
+  initial_state: initial_sync.initial_setup
+  states:
+  - id: initial_sync.initial_setup
+    label: Initial Sync Initialization
+    category: control
+    transitions:
+    - guard: CheckpointSyncRequired
+      actions: []
+      next_state: initial_sync.checkpoint_sync
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/SyncManager.java
+        function: start
+        lines: []
+    - guard: BackfillSyncRequired
+      actions: []
+      next_state: initial_sync.backfill_sync
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/SyncManager.java
+        function: start
+        lines: []
+    - guard: SyncTargetReached
+      actions:
+      - TransitionToRegularSync
+      next_state: initial_sync.complete
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: checkSyncTarget
+        lines: []
+    - guard: BeaconChainIsInitialized
+      actions:
+      - TransitionToRangeSync
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/SyncManager.java
+        function: start
+        lines: []
+  - id: initial_sync.checkpoint_sync
+    label: Checkpoint Synchronization
+    category: network
+    transitions:
+    - guard: CheckpointSyncIsComplete
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceFromAnchor
+      - StartBackfill
+      next_state: initial_sync.backfill_sync
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/checkpointsync/CheckpointSyncManager.java
+        function: onSyncComplete
+        lines: []
+    - guard: CheckpointSyncIsComplete
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceFromAnchor
+      - TransitionToRangeSync
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/checkpointsync/CheckpointSyncManager.java
+        function: onSyncComplete
+        lines: []
+    - guard: ApiCheckpointSyncFailed
+      actions:
+      - SelectNewCheckpointSource
+      - RetryCheckpointSync
+      - UpdateInitialSyncState
+      next_state: initial_sync.checkpoint_sync
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/checkpointsync/CheckpointSyncManager.java
+        function: onApiSyncFailed
+        lines: []
+    - guard: RandomPeerCheckpointSyncFailed
+      actions:
+      - SelectNewCheckpointSource
+      - RetryCheckpointSync
+      - UpdateInitialSyncState
+      next_state: initial_sync.checkpoint_sync
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/checkpointsync/CheckpointSyncManager.java
+        function: onPeerSyncFailed
+        lines: []
+    - guard: CheckpointPeerConnectionFailed
+      actions:
+      - SelectNewCheckpointSource
+      - RetryCheckpointSync
+      - UpdateInitialSyncState
+      next_state: initial_sync.checkpoint_sync
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/checkpointsync/CheckpointSyncManager.java
+        function: onPeerConnectionFailed
+        lines: []
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - ReportCheckpointSyncFailure
+      next_state: initial_sync.error
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/checkpointsync/CheckpointSyncManager.java
+        function: onWeakSubjectivityFailure
+        lines: []
+    - guard: MaxCheckpointFetchRetriesReached
+      actions:
+      - ReportCheckpointSyncFailure
+      next_state: initial_sync.error
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/checkpointsync/CheckpointSyncManager.java
+        function: onMaxRetriesReached
+        lines: []
+  - id: initial_sync.backfill_sync
+    label: Backfill Synchronization
+    category: sync
+    transitions:
+    - guard: BackfillComplete
+      actions:
+      - ReportSyncProgress
+      - TransitionToRangeSync
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onBackfillComplete
+        lines: []
+    - guard: BackfillDataAvailable
+      actions:
+      - ProcessNextBackfillChunk
+      next_state: initial_sync.processing_sync_data
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: processBackfillData
+        lines: []
+    - guard: SyncIsStalled
+      actions:
+      - ReportSyncStalled
+      next_state: initial_sync.stalled_recovery
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onStalled
+        lines: []
+  - id: initial_sync.range_sync_downloading
+    label: Range Synchronization Downloading
+    category: sync
+    transitions:
+    - guard: ShouldPerformBlobSidecarRangeSync
+      actions:
+      - RequestBlocksFromPeer
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.waiting_for_sync_data
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: requestBlocksAndBlobSidecars
+        lines: []
+    - guard: PeerCanSupplyBlocks
+      actions:
+      - RequestBlocksFromPeer
+      next_state: initial_sync.waiting_for_sync_data
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/singlepeer/SyncManager.java
+        function: isPeerSyncSuitable
+        lines:
+        - 272
+        - 283
+    - guard: SyncTargetReached
+      actions:
+      - TransitionToRegularSync
+      next_state: initial_sync.complete
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: checkSyncTarget
+        lines: []
+    - guard: SyncTargetIsStale
+      actions:
+      - ReevaluateSyncTarget
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: reevaluateSyncTarget
+        lines: []
+    - guard: FinalizedCheckpointHasChanged
+      actions:
+      - ReinitializeSyncFromNewFinalized
+      - ReevaluateSyncTarget
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onFinalizedCheckpointChanged
+        lines: []
+    - guard: SyncIsStalled
+      actions:
+      - ReportSyncStalled
+      next_state: initial_sync.stalled_recovery
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onStalled
+        lines: []
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - FallBackToRangeSync
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onHeadSlotLag
+        lines: []
+    - guard: NoPeerCanSupplyBlocks
+      actions:
+      - SelectAlternatePeer
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: findNextPeer
+        lines: []
+  - id: initial_sync.waiting_for_sync_data
+    label: Waiting For Sync Data
+    category: network
+    transitions:
+    - guard: RangeSyncProgressMade
+      actions:
+      - ReportSyncProgress
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onBlockProcessed
+        lines: []
+    - guard: BlobSidecarRangeResponseReceived
+      actions:
+      - ProcessBlobSidecarRangeResponse
+      next_state: initial_sync.processing_sync_data
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onBlobSidecarRangeResponse
+        lines: []
+    - guard: BlocksAreSequential
+      actions:
+      - ProcessRangeSyncBlocks
+      next_state: initial_sync.processing_sync_data
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onBlocksReceived
+        lines: []
+    - guard: SyncIsStalled
+      actions:
+      - ReportSyncStalled
+      next_state: initial_sync.stalled_recovery
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onStalled
+        lines: []
+    - guard: RangeSyncDownloadQueueIsEmpty
+      actions: []
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: checkQueueStatus
+        lines: []
+    - guard: BlobSidecarRangeResponseIsEmpty
+      actions:
+      - PenalizePeerForEmptyBlobSidecarResponse
+      - SelectAlternatePeer
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onEmptyBlobSidecarResponse
+        lines: []
+  - id: initial_sync.processing_sync_data
+    label: Processing Sync Data Batch
+    category: sync
+    transitions:
+    - guard: AllBlobSidecarsAreAvailableForBlockBatch
+      actions:
+      - ProcessRangeSyncBlocks
+      - ProcessBlobSidecarBatch
+      - CompleteBlockImport
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: processReadyBlocksAndSidecars
+        lines: []
+    - guard: BlobSidecarsRequiredForBlockRange
+      actions:
+      - RequestMissingBlobSidecarsForBatch
+      next_state: initial_sync.waiting_for_sync_data
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: requestMissingBlobSidecars
+        lines: []
+    - guard: BatchValidationFailed
+      actions:
+      - DiscardInvalidBlockBatch
+      - DecreasePeerScore
+      - SelectAlternatePeer
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onBatchValidationFailed
+        lines: []
+    - guard: BlockHasInvalidKzgCommitments
+      actions:
+      - DiscardInvalidBlockBatch
+      - DecreasePeerScore
+      - SelectAlternatePeer
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onInvalidKzgCommitments
+        lines: []
+    - guard: KzgCommitmentComputationFailed
+      actions:
+      - DiscardInvalidBlockBatch
+      - DecreasePeerScore
+      - SelectAlternatePeer
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onKzgComputationFailed
+        lines: []
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - DiscardInvalidBlockBatch
+      - InvalidateBlockAndDescendants
+      - DecreasePeerScore
+      - SelectAlternatePeer
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onExecutionPayloadInvalid
+        lines: []
+    - guard: OptimisticImportAllowed
+      actions:
+      - MarkBlockAsOptimistic
+      - SendNewPayloadToExecutionLayer
+      - UpdateForkChoiceWithOptimisticStatus
+      next_state: initial_sync.processing_optimistic_block
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: importOptimisticBlock
+        lines: []
+    - guard: PayloadStatusIsValid
+      actions:
+      - ProcessValidExecutionPayload
+      - UpdateForkChoiceHeadWithELStatus
+      - MarkBlockAsFullyValidated
+      - CompleteBlockImport
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: importValidatedBlock
+        lines: []
+    - guard: ParentBlockIsMissing
+      actions:
+      - StoreBlockAwaitingParent
+      - RequestMissingBlockByRoot
+      next_state: initial_sync.waiting_for_sync_data
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onMissingParent
+        lines: []
+    - guard: MissingParentBlockRequestTimedOut
+      actions:
+      - PenalizePeerForMissingParentTimeout
+      - SelectAlternatePeer
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onMissingParentTimeout
+        lines: []
+  - id: initial_sync.processing_optimistic_block
+    label: Processing Optimistic Block
+    category: exec
+    transitions:
+    - guard: PayloadStatusIsValid
+      actions:
+      - ProcessValidExecutionPayload
+      - UpdateForkChoiceHeadWithELStatus
+      - MarkBlockAsFullyValidated
+      - CompleteBlockImport
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onOptimisticBlockValidated
+        lines: []
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - DiscardInvalidBlockBatch
+      - InvalidateBlockAndDescendants
+      - DecreasePeerScore
+      - SelectAlternatePeer
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onOptimisticBlockInvalid
+        lines: []
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - UpdateOptimisticPayloadStatus
+      next_state: initial_sync.processing_optimistic_block
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onExecutionLayerSyncing
+        lines: []
+    - guard: ExecutionEngineResponseTimedOut
+      actions:
+      - HandleExecutionEngineTimeout
+      - RetryExecutionEngineRequest
+      next_state: initial_sync.processing_optimistic_block
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onExecutionEngineTimeout
+        lines: []
+    - guard: ExecutionLayerSyncIsStalled
+      actions:
+      - ReportExecutionLayerSyncStall
+      next_state: initial_sync.vuln_stuck_optimistic_sync
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: onExecutionLayerSyncStalled
+        lines: []
+  - id: initial_sync.stalled_recovery
+    label: Stalled Sync Recovery
+    category: sync
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      - FallBackToRangeSync
+      next_state: initial_sync.range_sync_downloading
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: handleStallRecovery
+        lines: []
+    - guard: SyncIsStalled
+      actions:
+      - ReportSyncStalled
+      next_state: initial_sync.error
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/MultipeerSyncService.java
+        function: handleStallFailure
+        lines: []
+  - id: initial_sync.complete
+    label: Initial Sync Complete
+    category: control
+    transitions:
+    - guard: 'True'
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/SyncManager.java
+        function: onSyncComplete
+        lines: []
+  - id: initial_sync.error
+    label: Initial Sync Error
+    category: error
+    transitions: []
+  - id: initial_sync.vuln_unbounded_batch_memory
+    label: '[VULN] Unbounded memory allocation for sync batches'
+    category: vulnerability
+    transitions: []
+  - id: initial_sync.vuln_race_block_blob_ingestion
+    label: '[VULN] Race condition in concurrent block/blob sidecar ingestion'
+    category: vulnerability
+    transitions: []
+  - id: initial_sync.vuln_stuck_optimistic_sync
+    label: '[VULN] Node stuck indefinitely in optimistic sync due to EL SYNCING status'
+    category: vulnerability
+    transitions: []
+- id: regular_sync
+  name: regular_sync
+  description: Maintains chain head via GossipSub. Subscribes to beacon_block, beacon_attestation,
+    beacon_aggregate_and_proof, etc. Validates received blocks, imports them, updates
+    fork-choice. Handles missing parents via BeaconBlocksByRoot. Falls back to range
+    sync if too far behind.
+  mode: active
+  initial_state: regular_sync.active
+  states:
+  - id: regular_sync.active
+    label: Active
+    category: main
+    transitions:
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - FallBackToRangeSync
+      - ReportSyncStalled
+      next_state: regular_sync.sync_fallback_required
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: checkSyncStatus
+        lines: []
+    - guard: ShouldFallBackToRangeSync
+      actions:
+      - FallBackToRangeSync
+      next_state: regular_sync.sync_fallback_required
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: checkSyncStatus
+        lines: []
+    - guard: SyncIsStalled
+      actions:
+      - ReportSyncStalled
+      - ResetSyncChain
+      next_state: regular_sync.sync_fallback_required
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: checkSyncStatus
+        lines: []
+    - guard: GossipBlockIsAlreadyKnown
+      actions:
+      - DropGossipBlock
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/networking/eth2/gossip/BlockGossipManager.java
+        function: onGossipBlock
+        lines: []
+    - guard: BlockIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: importBlock
+        lines: []
+    - guard: FutureBlockQueueIsFull
+      actions:
+      - DropGossipBlock
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/FutureBlocksBuffer.java
+        function: onBlock
+        lines: []
+    - guard: BlockIsTooOldForGossip
+      actions:
+      - DropGossipBlock
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/networking/eth2/gossip/BlockGossipManager.java
+        function: onGossipBlock
+        lines: []
+    - guard: ParentBlockIsMissing
+      actions:
+      - StoreBlockAwaitingParent
+      - RequestMissingBlockByRoot
+      next_state: regular_sync.awaiting_block_dependencies
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: importBlock
+        lines: []
+    - guard: KzgCommitmentsRequired
+      actions:
+      - StoreBlockAwaitingBlobSidecars
+      - RequestMissingBlobSidecarsByRoot
+      next_state: regular_sync.awaiting_block_dependencies
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: importBlock
+        lines: []
+    - guard: BlockIsAvailableForImport
+      actions: []
+      next_state: regular_sync.validating_block
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: importBlock
+        lines: []
+    - guard: BlobSidecarGossipIsAlreadyKnown
+      actions:
+      - RelayBlobSidecar
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/networking/eth2/gossip/BlobSidecarGossipManager.java
+        function: onGossipBlobSidecar
+        lines: []
+    - guard: BlobSidecarIsValid
+      actions:
+      - ProcessBlobSidecarGossip
+      - RelayBlobSidecar
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/networking/eth2/gossip/BlobSidecarGossipManager.java
+        function: onGossipBlobSidecar
+        lines: []
+    - guard: AttestationIsAlreadyKnown
+      actions:
+      - DropGossipAttestation
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/attestation/AttestationManager.java
+        function: onAttestation
+        lines: []
+    - guard: AttestationIsFromFutureSlot
+      actions:
+      - DropGossipAttestation
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/attestation/AttestationManager.java
+        function: onAttestation
+        lines: []
+    - guard: AttestationIsTooFarInFuture
+      actions:
+      - DropGossipAttestation
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/attestation/AttestationManager.java
+        function: onAttestation
+        lines: []
+    - guard: AttestationIsTooOld
+      actions:
+      - DropGossipAttestation
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/attestation/AttestationManager.java
+        function: onAttestation
+        lines: []
+    - guard: GossipAttestationIsValid
+      actions:
+      - AddAttestationToPool
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/attestation/AttestationManager.java
+        function: onAttestation
+        lines: []
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - EmitExecutionEngineDisconnectedEvent
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/beacon/sync/SyncService.java
+        function: onExecutionClientConnectionChange
+        lines: []
+    - guard: ExecutionLayerIsSyncing
+      actions:
+      - UpdateForkChoiceWithOptimisticStatus
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/beacon/sync/SyncService.java
+        function: onForkChoiceUpdated
+        lines: []
+    - guard: ShouldPerformBlobSidecarRangeSync
+      actions:
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.blob_sidecar_range_sync_active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/sync/forward/ForwardSyncService.java
+        function: start
+        lines: []
+    - guard: CurrentSlotIsAfterGenesis
+      actions:
+      - ProcessQueuedFutureBlock
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/FutureBlocksBuffer.java
+        function: onSlot
+        lines: []
+  - id: regular_sync.sync_fallback_required
+    label: Sync Fallback Required
+    category: sync
+    transitions:
+    - guard: HasSufficientPeersForSync
+      actions:
+      - TransitionToRangeSync
+      next_state: initial_sync.range_sync_active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: startSync
+        lines: []
+    - guard: OptimisticHeadDepthExceedsMax
+      actions:
+      - ReportSyncStalled
+      - FallBackToRangeSync
+      next_state: regular_sync.sync_fallback_required
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: checkSyncStatus
+        lines: []
+  - id: regular_sync.awaiting_block_dependencies
+    label: Awaiting Block Dependencies
+    category: block_processing
+    transitions:
+    - guard: BlockIsAvailableForImport
+      actions: []
+      next_state: regular_sync.validating_block
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: importBlock
+        lines: []
+    - guard: MissingParentBlockRequestTimedOut
+      actions:
+      - PenalizePeerForMissingParentTimeout
+      - DiscardInvalidBlockBatch
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: onMissingBlockTimeout
+        lines: []
+    - guard: AllBlobSidecarsAreAvailable
+      actions: []
+      next_state: regular_sync.validating_block
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: importBlock
+        lines: []
+    - guard: BlobSidecarRangeResponseIsEmpty
+      actions:
+      - DiscardInvalidBlockBatch
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: onBlobSidecarRangeResponse
+        lines: []
+    - guard: PayloadRetrievalTimedOut
+      actions:
+      - DiscardInvalidBlockBatch
+      - DecreasePeerScore
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: onPayloadRetrievalTimeout
+        lines: []
+  - id: regular_sync.validating_block
+    label: Validating Block
+    category: block_processing
+    transitions:
+    - guard: KzgCommitmentsRequired
+      actions:
+      - ComputeBlobKzgCommitments
+      next_state: regular_sync.validating_block
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: validateBlock
+        lines: []
+    - guard: VerifyBlobKzgCommitments
+      actions:
+      - VerifyBlobSidecar
+      next_state: regular_sync.validating_block
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: validateBlock
+        lines: []
+    - guard: ValidateBlobVersionedHashes
+      actions: []
+      next_state: regular_sync.validating_block
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: validateBlock
+        lines: []
+    - guard: BlockHasInvalidKzgCommitments
+      actions:
+      - InvalidateBlockAndDescendants
+      - DecreasePeerScore
+      - BanPeer
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: onInvalidKzgCommitments
+        lines: []
+    - guard: KzgCommitmentComputationFailed
+      actions:
+      - InvalidateBlockAndDescendants
+      - DecreasePeerScore
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: onKzgCommitmentComputationFailed
+        lines: []
+    - guard: BatchValidationFailed
+      actions:
+      - InvalidateBlock
+      - DecreasePeerScore
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: onBatchValidationFailed
+        lines: []
+    - guard: SyncCommitteePeriodIsActive
+      actions:
+      - ProcessSyncAggregate
+      next_state: regular_sync.validating_block
+      evidence:
+        file: ethereum/spec/src/main/java/tech/pegasys/teku/spec/logic/versions/altair/block/BlockProcessorAltair.java
+        function: processSyncAggregate
+        lines:
+        - 216
+        - 268
+    - guard: GossipBlockIsValid
+      actions: []
+      next_state: regular_sync.interacting_with_el
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: importBlock
+        lines: []
+    - guard: NOT GossipBlockIsValid
+      actions:
+      - InvalidateBlock
+      - DecreasePeerScore
+      - DropGossipBlock
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: validateBlock
+        lines: []
+  - id: regular_sync.interacting_with_el
+    label: Interacting with Execution Layer
+    category: block_processing
+    transitions:
+    - guard: ExecutionPayloadRequired
+      actions:
+      - SendNewPayloadToExecutionLayer
+      - SendForkchoiceUpdated
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: sendPayloadToExecutionClient
+        lines: []
+    - guard: ExecutionLayerIsSyncing
+      actions:
+      - MarkBlockAsOptimistic
+      - SendNewPayloadToExecutionLayer
+      - SendForkchoiceUpdated
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: sendPayloadToExecutionClient
+        lines: []
+    - guard: OptimisticImportAllowed
+      actions:
+      - MarkBlockAsOptimistic
+      - SendNewPayloadToExecutionLayer
+      - SendForkchoiceUpdated
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: sendPayloadToExecutionClient
+        lines: []
+    - guard: PayloadStatusIsValid
+      actions:
+      - ProcessValidExecutionPayload
+      - MarkBlockAsFullyValidated
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: handleExecutionPayloadResponse
+        lines: []
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlockAndDescendants
+      - RollbackToLastValidAncestor
+      - SendForkchoiceUpdated
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: handleExecutionPayloadResponse
+        lines: []
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - HandleExecutionEngineError
+      - AttemptReconnectToExecutionEngine
+      - SetExecutionEngineDisconnected
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: handleExecutionEngineError
+        lines: []
+    - guard: ExecutionEngineResponseTimedOut
+      actions:
+      - HandleExecutionEngineTimeout
+      - RetryExecutionEngineRequest
+      next_state: regular_sync.interacting_with_el
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: handleExecutionEngineTimeout
+        lines: []
+    - guard: ExecutionEngineSupportsDeneb
+      actions:
+      - ConfigureExecutionLayerForDeneb
+      next_state: regular_sync.interacting_with_el
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: configureExecutionLayer
+        lines: []
+    - guard: ExecutionPayloadReadyForBlock
+      actions:
+      - SendNewPayloadV3WithBlobs
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: sendPayloadToExecutionClient
+        lines: []
+    - guard: ExecutionEngineTransientError
+      actions:
+      - RetryExecutionEngineRequest
+      next_state: regular_sync.interacting_with_el
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: handleExecutionEngineError
+        lines: []
+    - guard: ExecutionLayerSyncIsStalled
+      actions:
+      - ReportExecutionLayerSyncStall
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/beacon/sync/SyncService.java
+        function: checkExecutionLayerSyncStatus
+        lines: []
+  - id: regular_sync.updating_fork_choice
+    label: Updating Fork Choice
+    category: fork_choice
+    transitions:
+    - guard: ChainReorgDetected
+      actions:
+      - EmitChainReorgEvent
+      - ReorganizeChain
+      - UpdateForkChoiceHeadWithELStatus
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/forkchoice/ForkChoice.java
+        function: onAttestedBlock
+        lines: []
+    - guard: ReorgDepthExceedsMaximumAllowed
+      actions:
+      - RejectDeepReorganization
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/forkchoice/ForkChoice.java
+        function: onAttestedBlock
+        lines: []
+    - guard: ProposerBoostIsEnabled
+      actions:
+      - ApplyProposerBoost
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/forkchoice/ForkChoice.java
+        function: onBlock
+        lines: []
+    - guard: BlockIsTimelyForProposerBoost
+      actions:
+      - ApplyProposerBoost
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/forkchoice/ForkChoice.java
+        function: onBlock
+        lines: []
+    - guard: BeaconNodeReadyForForkChoice
+      actions:
+      - CompleteBlockImport
+      - UpdateBlockMetrics
+      - UpdateJustifiedAndFinalizedCheckpoints
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: importBlock
+        lines: []
+    - guard: FinalizedBlockReceived
+      actions:
+      - UpdateJustifiedAndFinalizedCheckpoints
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/forkchoice/ForkChoice.java
+        function: onFinalizedBlock
+        lines: []
+    - guard: FinalizedCheckpointHasChanged
+      actions:
+      - ReportFinalizedCheckpointChange
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/forkchoice/ForkChoice.java
+        function: onFinalizedBlock
+        lines: []
+    - guard: NewHeadIsOnDifferentFork
+      actions:
+      - EmitChainReorgEvent
+      - ReorganizeChain
+      next_state: regular_sync.active
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/forkchoice/ForkChoice.java
+        function: onBlock
+        lines: []
+generated_at: '2026-05-08T14:53:58.093998+00:00'
+_iteration: 9
+_workflow: regular_sync

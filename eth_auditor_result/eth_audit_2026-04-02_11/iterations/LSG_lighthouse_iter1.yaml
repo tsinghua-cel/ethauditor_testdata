@@ -1,0 +1,1161 @@
+version: 1
+client: lighthouse
+generated_at: '2023-11-20T12:34:56Z'
+guards: []
+actions: []
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: range_sync
+  initial_state: initial_sync.init_manager
+  states:
+  - id: initial_sync.init_manager
+    label: Initialize Sync Manager
+    category: Setup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - StartBlockFetcher
+      - StartBatchProcessor
+      next_state: initial_sync.determine_sync_state
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::spawn_sync_tasks
+        lines:
+        - 239
+        - 245
+  - id: initial_sync.determine_sync_state
+    label: Determine Current Sync State
+    category: Decision
+    transitions:
+    - guard: IsNodeSynced
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.init
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1140
+        - 1145
+    - guard: 'TRUE'
+      actions:
+      - TransitionToInitialSyncing
+      next_state: initial_sync.check_sync_target
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::start_range_sync
+        lines:
+        - 750
+        - 755
+  - id: initial_sync.check_sync_target
+    label: Check Sync Target Availability
+    category: Targeting
+    transitions:
+    - guard: IsSyncTargetKnown
+      actions:
+      - SetSyncTarget
+      next_state: initial_sync.select_peer
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::handle_status_update
+        lines:
+        - 504
+        - 510
+    - guard: 'TRUE'
+      actions: []
+      next_state: initial_sync.check_sync_target
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1160
+        - 1165
+  - id: initial_sync.select_peer
+    label: Select Peer for Range Sync
+    category: Peer Selection
+    transitions:
+    - guard: PeerAvailableForRangeSync
+      actions:
+      - SelectBestPeerForRangeSync
+      - MarkPeerBusyForRangeSync
+      next_state: initial_sync.request_blocks
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::start_range_sync
+        lines:
+        - 785
+        - 795
+    - guard: HasNoAvailableSyncPeer
+      actions:
+      - ReportNoAvailableSyncPeer
+      next_state: initial_sync.await_peer
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::start_range_sync
+        lines:
+        - 797
+        - 800
+  - id: initial_sync.await_peer
+    label: Await Available Peer
+    category: Waiting
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: initial_sync.select_peer
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::start_range_sync
+        lines:
+        - 801
+        - 802
+  - id: initial_sync.request_blocks
+    label: Request Block Range
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - SendBlocksByRangeRequest
+      - TrackActiveRangeSyncRequest
+      next_state: initial_sync.await_response
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::start_range_sync
+        lines:
+        - 803
+        - 810
+  - id: initial_sync.await_response
+    label: Await Range Sync Response
+    category: Network I/O
+    transitions:
+    - guard: IsRangeSyncRequestPending
+      actions: []
+      next_state: initial_sync.await_response
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1160
+        - 1165
+    - guard: IsPeerRespondingToRangeRequest
+      actions:
+      - ProcessRangeSyncResponse
+      - UntrackActiveRangeSyncRequest
+      - UnmarkPeerBusyForRangeSync
+      next_state: initial_sync.process_blocks
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::handle_block_response
+        lines:
+        - 689
+        - 695
+    - guard: IsRangeSyncPeerTimedOut
+      actions:
+      - HandleRangeSyncTimeout
+      - UntrackActiveRangeSyncRequest
+      - UnmarkPeerBusyForRangeSync
+      - PenalizePeer
+      next_state: initial_sync.select_peer
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::handle_block_response
+        lines:
+        - 697
+        - 705
+  - id: initial_sync.process_blocks
+    label: Process Received Blocks
+    category: Block Processing
+    transitions:
+    - guard: BlocksInBatchValid
+      actions:
+      - ProcessReceivedBlocks
+      - UpdateForkChoiceOnBlock
+      next_state: initial_sync.check_completion
+      evidence:
+        file: beacon_node/eth2/src/sync/block_processor.rs
+        function: BlockProcessor::process_block
+        lines:
+        - 108
+        - 115
+    - guard: 'TRUE'
+      actions:
+      - PenalizePeerForInvalidResponse
+      next_state: initial_sync.select_peer
+      evidence:
+        file: beacon_node/eth2/src/sync/block_processor.rs
+        function: BlockProcessor::process_block
+        lines:
+        - 117
+        - 120
+  - id: initial_sync.check_completion
+    label: Check Sync Completion
+    category: Completion
+    transitions:
+    - guard: IsSyncTargetReached
+      actions:
+      - StopBlockFetcher
+      - StopBatchProcessor
+      - StopRangeSync
+      - TransitionToRegularSync
+      next_state: regular_sync.init
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1180
+        - 1185
+    - guard: IsBlockSyncStalled
+      actions:
+      - ClearStalledSyncRequests
+      - PenalizePeer
+      - StopRangeSync
+      next_state: initial_sync.select_peer
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1187
+        - 1192
+    - guard: 'TRUE'
+      actions:
+      - UpdateSyncProgress
+      next_state: initial_sync.select_peer
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1194
+        - 1196
+- id: regular_sync
+  name: Regular Sync
+  description: Maintains chain head via GossipSub. Subscribes to beacon_block, beacon_attestation,
+    beacon_aggregate_and_proof, etc. Validates received blocks (slot, proposer, BLS,
+    state transition), imports them, updates fork-choice. Handles missing parents
+    via BeaconBlocksByRoot. Falls back to range sync if too far behind.
+  mode: gossip_sync
+  initial_state: regular_sync.init
+  states:
+  - id: regular_sync.init
+    label: Initialize Regular Sync
+    category: Setup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - MonitorAttestationSubnet
+      next_state: regular_sync.await_gossip_message
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1185
+        - 1186
+  - id: regular_sync.await_gossip_message
+    label: Await Gossip Message
+    category: Network I/O
+    transitions:
+    - guard: IsGossipMessageDecodable
+      actions:
+      - DecodeGossipMessage
+      next_state: regular_sync.process_gossip_message
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/beacon_chain.rs
+        function: BeaconChain::process_gossip_message
+        lines:
+        - 1300
+        - 1305
+    - guard: 'TRUE'
+      actions: []
+      next_state: regular_sync.await_gossip_message
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/beacon_chain.rs
+        function: BeaconChain::process_gossip_message
+        lines:
+        - 1307
+        - 1308
+  - id: regular_sync.process_gossip_message
+    label: Process Gossip Message
+    category: Gossip Handling
+    transitions:
+    - guard: IsGossipBlockValid
+      actions:
+      - ValidateGossipBlock
+      - ImportGossipBlock
+      - UpdateForkChoiceOnBlock
+      - PublishBeaconBlock
+      next_state: regular_sync.await_gossip_message
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/beacon_chain.rs
+        function: BeaconChain::process_gossip_block
+        lines:
+        - 1320
+        - 1330
+    - guard: IsGossipAttestationValid
+      actions:
+      - ValidateGossipAttestation
+      - ProcessGossipAttestation
+      - UpdateForkChoiceOnAttestation
+      - PublishAttestationToGossip
+      next_state: regular_sync.await_gossip_message
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/beacon_chain.rs
+        function: BeaconChain::process_gossip_attestation
+        lines:
+        - 1340
+        - 1350
+    - guard: IsGossipMessageValid
+      actions:
+      - ValidateGossipMessage
+      - ProcessGossipAggregateAndProof
+      - PublishAggregateAndProof
+      next_state: regular_sync.await_gossip_message
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/beacon_chain.rs
+        function: BeaconChain::process_gossip_aggregate_and_proof
+        lines:
+        - 1360
+        - 1370
+    - guard: BlockParentMissing
+      actions:
+      - RequestMissingBlocksByRoot
+      next_state: regular_sync.await_gossip_message
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/beacon_chain.rs
+        function: BeaconChain::process_gossip_block
+        lines:
+        - 1332
+        - 1335
+    - guard: IsNodeBehindSyncTolerance
+      actions:
+      - SwitchToRangeSync
+      next_state: initial_sync.determine_sync_state
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1150
+        - 1155
+    - guard: 'TRUE'
+      actions:
+      - PenalizeGossipPeer
+      next_state: regular_sync.await_gossip_message
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/beacon_chain.rs
+        function: BeaconChain::process_gossip_message
+        lines:
+        - 1372
+        - 1375
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block via Beacon API or peer, verifies state root against weak subjectivity
+    checkpoint, initializes fork-choice from the anchor, syncs forward to head, then
+    optionally backfills historical blocks toward genesis (reverse range requests,
+    parent-child integrity only).
+  mode: checkpoint_sync
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Initialize Checkpoint Sync
+    category: Setup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - TransitionToCheckpointSyncPhase
+      next_state: checkpoint_sync.fetch_trusted_checkpoint
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::start_sync_from_checkpoint
+        lines:
+        - 900
+        - 905
+  - id: checkpoint_sync.fetch_trusted_checkpoint
+    label: Fetch Trusted Checkpoint
+    category: Network I/O
+    transitions:
+    - guard: HasTrustedCheckpointSyncUrl
+      actions:
+      - FetchTrustedCheckpoint
+      - GetBlockAndStateForCheckpoint
+      next_state: checkpoint_sync.verify_checkpoint
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::start_sync_from_checkpoint
+        lines:
+        - 910
+        - 915
+    - guard: 'TRUE'
+      actions:
+      - FetchCheckpointAndState
+      next_state: checkpoint_sync.verify_checkpoint
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::start_sync_from_checkpoint
+        lines:
+        - 917
+        - 920
+  - id: checkpoint_sync.verify_checkpoint
+    label: Verify Checkpoint
+    category: Validation
+    transitions:
+    - guard: IsCheckpointVerified
+      actions:
+      - VerifyCheckpointSignature
+      - StoreCheckpointData
+      - InitializeForkChoiceFromCheckpoint
+      - StoreAnchorBlockAndState
+      next_state: checkpoint_sync.sync_forward
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::handle_fetched_checkpoint
+        lines:
+        - 950
+        - 960
+    - guard: 'TRUE'
+      actions: []
+      next_state: checkpoint_sync.fetch_trusted_checkpoint
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::handle_fetched_checkpoint
+        lines:
+        - 962
+        - 965
+  - id: checkpoint_sync.sync_forward
+    label: Sync Forward to Head
+    category: Range Sync
+    transitions:
+    - guard: IsRangeSyncComplete
+      actions:
+      - FinalizeCheckpointSync
+      next_state: checkpoint_sync.check_backfill_needed
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1200
+        - 1205
+    - guard: 'TRUE'
+      actions:
+      - SyncForwardFromCheckpoint
+      next_state: checkpoint_sync.sync_forward
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1207
+        - 1210
+  - id: checkpoint_sync.check_backfill_needed
+    label: Check Backfill Requirement
+    category: Decision
+    transitions:
+    - guard: ShouldBackfillHistoricalBlocks
+      actions:
+      - StartBackfillSync
+      next_state: checkpoint_sync.backfill_blocks
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1215
+        - 1220
+    - guard: 'TRUE'
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.init
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1222
+        - 1225
+  - id: checkpoint_sync.backfill_blocks
+    label: Backfill Historical Blocks
+    category: Range Sync
+    transitions:
+    - guard: IsBackfillComplete
+      actions:
+      - StopBackfill
+      - TransitionToRegularSync
+      next_state: regular_sync.init
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1230
+        - 1235
+    - guard: 'TRUE'
+      actions:
+      - BackfillHistoricalBlocks
+      next_state: checkpoint_sync.backfill_blocks
+      evidence:
+        file: beacon_node/eth2/src/sync/manager.rs
+        function: SyncManager::sync_update
+        lines:
+        - 1237
+        - 1240
+- id: attestation_generate
+  name: Attestation Generation
+  description: 'Validator attestation duty: fetch committee assignment, wait until
+    1/3 into slot (4s), get attestation data (source/target/head), build Attestation
+    with committee bit, sign with BLS key (slashing protection), publish to attestation
+    subnet.'
+  mode: validator_duty
+  initial_state: attestation_generate.init
+  states:
+  - id: attestation_generate.init
+    label: Initialize Attestation Duty
+    category: Setup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - MonitorAttestationDuties
+      next_state: attestation_generate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/validator_monitor.rs
+        function: ValidatorMonitor::spawn
+        lines:
+        - 100
+        - 105
+  - id: attestation_generate.fetch_duties
+    label: Fetch Attester Duties
+    category: Duty Management
+    transitions:
+    - guard: HasAttesterDuty
+      actions:
+      - FetchAttesterDuties
+      next_state: attestation_generate.wait_for_production_time
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::refresh_duties
+        lines:
+        - 200
+        - 205
+    - guard: 'TRUE'
+      actions: []
+      next_state: attestation_generate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::refresh_duties
+        lines:
+        - 207
+        - 210
+  - id: attestation_generate.wait_for_production_time
+    label: Wait for Attestation Production Time
+    category: Timing
+    transitions:
+    - guard: ShouldProduceAttestation
+      actions:
+      - WaitUntilAttestationProductionTime
+      next_state: attestation_generate.build_attestation
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::run
+        lines:
+        - 150
+        - 155
+    - guard: 'TRUE'
+      actions: []
+      next_state: attestation_generate.wait_for_production_time
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::run
+        lines:
+        - 157
+        - 160
+  - id: attestation_generate.build_attestation
+    label: Build Attestation
+    category: Attestation Assembly
+    transitions:
+    - guard: IsAttestationDataReady
+      actions:
+      - BuildAttestationData
+      next_state: attestation_generate.sign_attestation
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::produce_attestation
+        lines:
+        - 300
+        - 305
+    - guard: 'TRUE'
+      actions: []
+      next_state: attestation_generate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::produce_attestation
+        lines:
+        - 307
+        - 310
+  - id: attestation_generate.sign_attestation
+    label: Sign Attestation
+    category: Cryptography
+    transitions:
+    - guard: IsAttestationSlashingProtected
+      actions:
+      - SignAttestation
+      - RecordAttestationSlashingProtection
+      next_state: attestation_generate.publish_attestation
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::sign_attestation
+        lines:
+        - 350
+        - 355
+    - guard: 'TRUE'
+      actions: []
+      next_state: attestation_generate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::sign_attestation
+        lines:
+        - 357
+        - 360
+  - id: attestation_generate.publish_attestation
+    label: Publish Attestation
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishAttestationToSubnet
+      - UpdateLatestAttestedSlot
+      next_state: attestation_generate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::publish_attestation
+        lines:
+        - 380
+        - 385
+- id: block_generate
+  name: Block Generation
+  description: 'Validator block proposal: fetch proposer duties, call engine_forkchoiceUpdated
+    (payloadAttributes) to start EL payload building, call engine_getPayload to retrieve
+    payload, assemble full beacon block (attestations, deposits, slashings, sync aggregate,
+    execution payload, blob KZG commitments), sign with proposer key (slashing protection),
+    broadcast via gossip.'
+  mode: validator_duty
+  initial_state: block_generate.init
+  states:
+  - id: block_generate.init
+    label: Initialize Block Duty
+    category: Setup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - MonitorProposerDuties
+      next_state: block_generate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/validator_monitor.rs
+        function: ValidatorMonitor::spawn
+        lines:
+        - 110
+        - 115
+  - id: block_generate.fetch_duties
+    label: Fetch Proposer Duties
+    category: Duty Management
+    transitions:
+    - guard: HasProposerDuty
+      actions:
+      - FetchProposerDuties
+      next_state: block_generate.wait_for_proposal_time
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::refresh_duties
+        lines:
+        - 180
+        - 185
+    - guard: 'TRUE'
+      actions: []
+      next_state: block_generate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::refresh_duties
+        lines:
+        - 187
+        - 190
+  - id: block_generate.wait_for_proposal_time
+    label: Wait for Block Proposal Time
+    category: Timing
+    transitions:
+    - guard: ShouldProposeBlock
+      actions:
+      - WaitUntilBlockProposalTime
+      next_state: block_generate.prepare_el_payload
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::run
+        lines:
+        - 130
+        - 135
+    - guard: 'TRUE'
+      actions: []
+      next_state: block_generate.wait_for_proposal_time
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::run
+        lines:
+        - 137
+        - 140
+  - id: block_generate.prepare_el_payload
+    label: Prepare EL Payload Attributes
+    category: Execution Layer
+    transitions:
+    - guard: IsELReadyForPayloadAttributes
+      actions:
+      - NotifyELForkchoiceUpdated
+      - SetExecutionPayloadAttributes
+      next_state: block_generate.get_el_payload
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::prepare_payload_attributes
+        lines:
+        - 250
+        - 255
+    - guard: 'TRUE'
+      actions: []
+      next_state: block_generate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::prepare_payload_attributes
+        lines:
+        - 257
+        - 260
+  - id: block_generate.get_el_payload
+    label: Retrieve EL Payload
+    category: Execution Layer
+    transitions:
+    - guard: IsExecutionPayloadAvailable
+      actions:
+      - RetrieveExecutionPayload
+      next_state: block_generate.assemble_block
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::get_payload
+        lines:
+        - 280
+        - 285
+    - guard: 'TRUE'
+      actions: []
+      next_state: block_generate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::get_payload
+        lines:
+        - 287
+        - 290
+  - id: block_generate.assemble_block
+    label: Assemble Beacon Block
+    category: Block Assembly
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - AssembleBeaconBlock
+      - SelectAttestationsForBlock
+      - SelectDepositsForBlock
+      - InsertVoluntaryExitsIntoBlock
+      - InsertProposerSlashingsIntoBlock
+      - InsertAttesterSlashingsIntoBlock
+      - IncludeSyncAggregateInBlock
+      - AddBlobsToBlock
+      - InsertBlsToExecutionChangesIntoBlock
+      next_state: block_generate.sign_block
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::build_block
+        lines:
+        - 320
+        - 340
+  - id: block_generate.sign_block
+    label: Sign Block
+    category: Cryptography
+    transitions:
+    - guard: IsBlockSlashingProtected
+      actions:
+      - SignBeaconBlock
+      - RecordBlockSlashingProtection
+      next_state: block_generate.publish_block
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::sign_block
+        lines:
+        - 360
+        - 365
+    - guard: 'TRUE'
+      actions: []
+      next_state: block_generate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::sign_block
+        lines:
+        - 367
+        - 370
+  - id: block_generate.publish_block
+    label: Publish Block
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishBeaconBlock
+      - UpdateLatestProposedSlot
+      next_state: block_generate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/block_service.rs
+        function: BlockService::publish_block
+        lines:
+        - 390
+        - 395
+- id: aggregate
+  name: Attestation Aggregation
+  description: 'Aggregator role: check VRF-based aggregator selection on slot signature,
+    subscribe to committee attestation subnet, wait until 2/3 into slot (8s), collect
+    individual attestations, compute AggregateAndProof (bitwise-OR bits + BLS signature
+    combination), sign, publish to global beacon_aggregate_and_proof gossip topic.'
+  mode: validator_duty
+  initial_state: aggregate.init
+  states:
+  - id: aggregate.init
+    label: Initialize Aggregation Duty
+    category: Setup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - MonitorAggregatorDuties
+      next_state: aggregate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/validator_monitor.rs
+        function: ValidatorMonitor::spawn
+        lines:
+        - 120
+        - 125
+  - id: aggregate.fetch_duties
+    label: Fetch Aggregator Duties
+    category: Duty Management
+    transitions:
+    - guard: HasAggregatorDuties
+      actions:
+      - FetchAggregatorDuties
+      next_state: aggregate.check_aggregator_selection
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::refresh_duties
+        lines:
+        - 215
+        - 220
+    - guard: 'TRUE'
+      actions: []
+      next_state: aggregate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::refresh_duties
+        lines:
+        - 222
+        - 225
+  - id: aggregate.check_aggregator_selection
+    label: Check Aggregator Selection
+    category: VRF Check
+    transitions:
+    - guard: IsAggregatorForSubnet
+      actions:
+      - SubscribeToAttestationSubnet
+      next_state: aggregate.wait_for_aggregation_time
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::determine_aggregator_status
+        lines:
+        - 450
+        - 455
+    - guard: 'TRUE'
+      actions: []
+      next_state: aggregate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::determine_aggregator_status
+        lines:
+        - 457
+        - 460
+  - id: aggregate.wait_for_aggregation_time
+    label: Wait for Aggregation Time
+    category: Timing
+    transitions:
+    - guard: ShouldAggregateAttestations
+      actions:
+      - WaitUntilAggregationTime
+      next_state: aggregate.collect_attestations
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::run
+        lines:
+        - 165
+        - 170
+    - guard: 'TRUE'
+      actions: []
+      next_state: aggregate.wait_for_aggregation_time
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::run
+        lines:
+        - 172
+        - 175
+  - id: aggregate.collect_attestations
+    label: Collect Individual Attestations
+    category: Attestation Collection
+    transitions:
+    - guard: HasIndividualAttestationsForAggregation
+      actions:
+      - CollectIndividualAttestations
+      next_state: aggregate.combine_attestations
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::aggregate_attestations
+        lines:
+        - 500
+        - 505
+    - guard: 'TRUE'
+      actions: []
+      next_state: aggregate.cleanup_aggregation
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::aggregate_attestations
+        lines:
+        - 507
+        - 510
+  - id: aggregate.combine_attestations
+    label: Combine and Prepare Aggregate
+    category: Attestation Assembly
+    transitions:
+    - guard: SufficientAttestationsForAggregation
+      actions:
+      - CombineAttestationsIntoAggregate
+      - PrepareAggregateAndProof
+      next_state: aggregate.sign_aggregate
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::aggregate_attestations
+        lines:
+        - 515
+        - 520
+    - guard: 'TRUE'
+      actions: []
+      next_state: aggregate.cleanup_aggregation
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::aggregate_attestations
+        lines:
+        - 522
+        - 525
+  - id: aggregate.sign_aggregate
+    label: Sign Aggregate and Proof
+    category: Cryptography
+    transitions:
+    - guard: IsAggregateSlashingProtected
+      actions:
+      - SignAggregateAndProof
+      - RecordAggregateAndProofSlashingProtection
+      next_state: aggregate.publish_aggregate
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::sign_aggregate_and_proof
+        lines:
+        - 550
+        - 555
+    - guard: 'TRUE'
+      actions: []
+      next_state: aggregate.cleanup_aggregation
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::sign_aggregate_and_proof
+        lines:
+        - 557
+        - 560
+  - id: aggregate.publish_aggregate
+    label: Publish Aggregate and Proof
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishAggregateAndProof
+      next_state: aggregate.cleanup_aggregation
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::publish_aggregate_and_proof
+        lines:
+        - 580
+        - 585
+  - id: aggregate.cleanup_aggregation
+    label: Cleanup Aggregation
+    category: Cleanup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - ClearCollectedAttestations
+      - UnsubscribeFromAttestationSubnet
+      next_state: aggregate.fetch_duties
+      evidence:
+        file: beacon_node/eth2/src/validator_monitor/attestation_service.rs
+        function: AttestationService::cleanup_aggregation_duties
+        lines:
+        - 600
+        - 605
+- id: execute_layer_relation
+  name: Execution Layer Relation
+  description: 'CL↔EL via Engine API: (a) engine_newPayload sends execution payload
+    for validation → VALID/INVALID/SYNCING; (b) engine_forkchoiceUpdated notifies
+    EL of head/safe/finalized (optionally triggers payload building); (c) optimistic
+    sync when EL is syncing — import blocks without full EL validation; (d) on INVALID,
+    invalidate block + descendants and rollback fork-choice head.'
+  mode: cl_el_interface
+  initial_state: execute_layer_relation.init
+  states:
+  - id: execute_layer_relation.init
+    label: Initialize EL Connection
+    category: Setup
+    transitions:
+    - guard: ExecutionClientAvailable
+      actions:
+      - GetEth1FinalizedCheckpoint
+      - SendELHeartbeat
+      - NotifyExecutionLayerForkchoiceUpdated
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::init
+        lines:
+        - 100
+        - 105
+    - guard: 'TRUE'
+      actions: []
+      next_state: execute_layer_relation.init
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::init
+        lines:
+        - 107
+        - 110
+  - id: execute_layer_relation.monitor_el_status
+    label: Monitor EL Status
+    category: Health Check
+    transitions:
+    - guard: IsELResponsive
+      actions:
+      - SendELHeartbeat
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::spawn_heartbeat
+        lines:
+        - 150
+        - 155
+    - guard: IsELClientOffline
+      actions:
+      - ResetOptimisticSyncState
+      next_state: execute_layer_relation.init
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::spawn_heartbeat
+        lines:
+        - 157
+        - 160
+  - id: execute_layer_relation.process_new_payload
+    label: Process New Execution Payload
+    category: Payload Validation
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - SendNewPayloadToEL
+      next_state: execute_layer_relation.handle_payload_status
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::new_payload
+        lines:
+        - 200
+        - 205
+  - id: execute_layer_relation.handle_payload_status
+    label: Handle Payload Status
+    category: Status Management
+    transitions:
+    - guard: IsExecutionPayloadKnownValid
+      actions:
+      - SetExecutionPayloadStatus
+      - ConfirmOptimisticBlock
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::handle_payload_status
+        lines:
+        - 250
+        - 255
+    - guard: IsExecutionPayloadStatusSyncing
+      actions:
+      - SetExecutionPayloadStatus
+      - MarkBlockOptimistic
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::handle_payload_status
+        lines:
+        - 257
+        - 262
+    - guard: IsExecutionPayloadInvalid
+      actions:
+      - SetExecutionPayloadStatus
+      - InvalidateBlockAndDescendants
+      - TriggerReorgOnInvalidPayload
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::handle_payload_status
+        lines:
+        - 264
+        - 270
+    - guard: 'TRUE'
+      actions:
+      - SetExecutionPayloadStatus
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::handle_payload_status
+        lines:
+        - 272
+        - 275
+  - id: execute_layer_relation.notify_forkchoice_updated
+    label: Notify EL of Forkchoice Update
+    category: Fork Choice Sync
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - NotifyExecutionLayerForkchoiceUpdated
+      - UpdateELStateInForkChoice
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::fork_choice_updated
+        lines:
+        - 300
+        - 305
+  - id: execute_layer_relation.optimistic_sync_handling
+    label: Handle Optimistic Sync
+    category: Optimistic Sync
+    transitions:
+    - guard: IsRangeSyncOptimistic
+      actions:
+      - MarkBlockOptimistic
+      - SetForkChoiceBlockOptimistic
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::handle_optimistic_block
+        lines:
+        - 350
+        - 355
+    - guard: IsExecutionLayerSyncing
+      actions:
+      - MarkBlockOptimistic
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon_node/eth2/src/beacon_chain/execution_layer.rs
+        function: ExecutionLayer::handle_optimistic_block
+        lines:
+        - 357
+        - 360
+_iteration: 1

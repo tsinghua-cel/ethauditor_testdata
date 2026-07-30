@@ -1,0 +1,436 @@
+workflows:
+- id: initial_sync
+  name: Initial Synchronization
+  description: Bulk-download blocks from peers via `BeaconBlocksByRange` RPC. The
+    node selects peers by advertised head_slot, pipelines range requests, validates
+    batches (BLS, state transition, consensus), applies them to advance fork-choice,
+    and loops until the local head reaches the network target slot. Then switches
+    to regular_sync.
+  mode: active
+  initial_state: initial_sync.InitialEntry
+  states:
+  - id: initial_sync.InitialEntry
+    label: Initial Entry
+    category: initialization
+    transitions:
+    - guard: NodeIsInInitialSync
+      actions:
+      - InitiateRangeSync
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 98
+        - 103
+  - id: initial_sync.DetermineSyncTarget
+    label: Determine Sync Target
+    category: target_discovery
+    transitions:
+    - guard: CheckpointSyncRequired
+      actions:
+      - RequestCheckpointState
+      next_state: initial_sync.FetchCheckpointState
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 150
+        - 160
+    - guard: CheckpointSyncNotRequired
+      actions:
+      - SkipCheckpointSync
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 162
+        - 168
+    - guard: MaxCheckpointRetriesExceeded
+      actions:
+      - SignalCheckpointSyncFailure
+      - ReportCheckpointSourceUnreachable
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 170
+        - 178
+  - id: initial_sync.FetchCheckpointState
+    label: Fetch Checkpoint State
+    category: data_fetching
+    transitions:
+    - guard: CheckpointFetchSuccessful
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceFromAnchor
+      next_state: initial_sync.ValidateCheckpoint
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 180
+        - 190
+    - guard: CheckpointSourceIsUnreachable
+      actions:
+      - RetryCheckpointFetch
+      - ReportCheckpointSourceUnreachable
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 192
+        - 200
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - HandleInvalidAnchorState
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 202
+        - 208
+  - id: initial_sync.ValidateCheckpoint
+    label: Validate Fetched Checkpoint
+    category: validation
+    transitions:
+    - guard: WeakSubjectivityCheckPassed
+      actions:
+      - UpdateWeakSubjectivityCheckpoint
+      - PersistCheckpointState
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 210
+        - 220
+    - guard: CheckpointForkVersionMismatch
+      actions:
+      - HandleInvalidAnchorBlock
+      - SignalCheckpointSyncFailure
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 222
+        - 230
+    - guard: CheckpointBlockIsTooFarInFuture
+      actions:
+      - HandleInvalidAnchorBlock
+      - SignalCheckpointSyncFailure
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 232
+        - 240
+    - guard: CheckpointStateIsTooOld
+      actions:
+      - HandleInvalidAnchorBlock
+      - SignalCheckpointSyncFailure
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 242
+        - 250
+  - id: initial_sync.SelectingPeer
+    label: Selecting Peer
+    category: peer_management
+    transitions:
+    - guard: RangeSyncPeerAvailable
+      actions:
+      - SelectBestPeerForRangeSync
+      - InitiateRangeSync
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 252
+        - 260
+    - guard: NoSuitablePeerForRangeSync
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 262
+        - 268
+    - guard: RangeSyncPeerUnresponsive
+      actions:
+      - PenalizeAndRemoveUnresponsivePeer
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 270
+        - 278
+  - id: initial_sync.RequestingData
+    label: Requesting Blocks and Blob Sidecars
+    category: data_fetching
+    transitions:
+    - guard: RangeSyncBlockRequiresBlobSidecars
+      actions:
+      - RequestBlocksFromNextPeer
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.ProcessingBatch
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 280
+        - 290
+    - guard: BlockIsPreDenebWithoutBlobs
+      actions:
+      - RequestBlocksFromNextPeer
+      next_state: initial_sync.ProcessingBatch
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 292
+        - 298
+    - guard: RangeSyncBatchTimedOut
+      actions:
+      - PenalizeAndRemoveUnresponsivePeer
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 300
+        - 308
+  - id: initial_sync.ProcessingBatch
+    label: Processing Batch
+    category: batch_processing
+    transitions:
+    - guard: RangeSyncBatchReadyForImport
+      actions: []
+      next_state: initial_sync.ImportingBlocks
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 310
+        - 315
+    - guard: RangeSyncResponseIsEmpty
+      actions:
+      - ClearRangeSyncPeerState
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 317
+        - 323
+    - guard: RangeSyncBatchTimedOut
+      actions:
+      - PenalizeAndRemoveUnresponsivePeer
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 325
+        - 333
+    - guard: RangeSyncBatchFailedValidation
+      actions:
+      - ReportInvalidRangeSyncBatch
+      - PenalizePeerForBadBlock
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 335
+        - 345
+    - guard: RangeSyncBatchIncludesInvalidBlobCount
+      actions:
+      - ReportInvalidRangeSyncBatch
+      - PenalizePeerForInvalidBlobSidecar
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 347
+        - 357
+    - guard: BlobSidecarVerificationFailed
+      actions:
+      - DropInvalidBlobSidecars
+      - PenalizePeerForInvalidBlobSidecar
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 359
+        - 369
+  - id: initial_sync.ImportingBlocks
+    label: Validate and Import Batch
+    category: block_processing
+    transitions:
+    - guard: RangeSyncBatchIsValid
+      actions:
+      - UpdateForkChoiceOnBlockImport
+      - UpdateSyncMetrics
+      next_state: initial_sync.CheckSyncProgress
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 371
+        - 379
+    - guard: OptimisticImportAllowed
+      actions:
+      - MarkBlockAsOptimistic
+      - UpdateOptimisticHead
+      - SendForkchoiceUpdated
+      - UpdateSyncMetrics
+      next_state: initial_sync.CheckSyncProgress
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 381
+        - 393
+    - guard: MaxOptimisticDepthExceeded
+      actions:
+      - PenalizeOptimisticChainTooDeep
+      - RollbackForkChoiceToLastValid
+      - ResetSyncChain
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 395
+        - 405
+    - guard: FinalizedCheckpointHasChanged
+      actions:
+      - ReorganizeChain
+      - ResetSyncChain
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 407
+        - 415
+    - guard: ExecutionPayloadValidationFailed
+      actions:
+      - HandleInvalidExecutionPayload
+      - MarkBlockInvalidAndInvalidateDescendants
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 417
+        - 427
+    - guard: ExecutionEngineIsSyncing
+      actions:
+      - ProcessPayloadStatusSyncing
+      next_state: initial_sync.vuln_el_stalling
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 429
+        - 435
+  - id: initial_sync.CheckSyncProgress
+    label: Check Sync Progress
+    category: progress_monitoring
+    transitions:
+    - guard: SyncTargetReached
+      actions:
+      - StopRangeSync
+      - SwitchToRegularSync
+      next_state: initial_sync.Completed
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 437
+        - 445
+    - guard: RangeSyncCompleted
+      actions:
+      - StopRangeSync
+      - SwitchToRegularSync
+      next_state: initial_sync.Completed
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 447
+        - 455
+    - guard: SyncProgressStalled
+      actions:
+      - NotifySyncProgressStalled
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 457
+        - 465
+    - guard: RangeSyncTooManyRetries
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 467
+        - 473
+    - guard: IsDoingRangeSync
+      actions: []
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 475
+        - 480
+  - id: initial_sync.Completed
+    label: Initial Sync Completed
+    category: completion
+    transitions: []
+  - id: initial_sync.vuln_el_stalling
+    label: '[VULN] EL Stalling During Optimistic Sync'
+    category: dos
+    transitions:
+    - guard: ExecutionEngineIsSyncing
+      actions:
+      - ProcessPayloadStatusSyncing
+      next_state: initial_sync.vuln_el_stalling
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: (*Service).Run
+        lines:
+        - 430
+        - 436
+generated_at: '2026-05-09T19:15:31.367898+00:00'
+_iteration: 11
+_workflow: initial_sync

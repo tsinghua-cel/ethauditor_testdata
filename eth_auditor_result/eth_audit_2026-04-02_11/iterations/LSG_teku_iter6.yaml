@@ -1,0 +1,1286 @@
+version: 1
+client: teku
+generated_at: '2024-07-30T12:00:00Z'
+guards: []
+actions: []
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: initial_sync
+  initial_state: initial_sync.initializing
+  states:
+  - id: initial_sync.initializing
+    label: Initializing Sync Services
+    category: Setup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - TransitionToInitialSyncing
+      - StartRangeSync
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: startInitialSync
+        lines:
+        - 232
+        - 235
+  - id: initial_sync.selecting_sync_target
+    label: Selecting Sync Target and Peer
+    category: Peer Management
+    transitions:
+    - guard: IsSyncTargetKnown
+      actions:
+      - SetSyncTarget
+      next_state: initial_sync.starting_range_sync
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: startRangeSync
+        lines:
+        - 245
+        - 246
+    - guard: HasNoAvailableSyncPeer
+      actions:
+      - ReportNoAvailableSyncPeer
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: startRangeSync
+        lines:
+        - 247
+        - 248
+  - id: initial_sync.starting_range_sync
+    label: Initiating Range Sync Request
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - StartBlockFetcher
+      - StartBatchProcessor
+      - TrackActiveRangeSyncRequest
+      - SendBlocksByRangeRequest
+      next_state: initial_sync.awaiting_response
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: startRangeSync
+        lines:
+        - 253
+        - 260
+  - id: initial_sync.awaiting_response
+    label: Waiting for Peer Response
+    category: Network I/O
+    transitions:
+    - guard: IsPeerRespondingToRangeRequest
+      actions:
+      - UntrackActiveRangeSyncRequest
+      - UnmarkPeerBusyForRangeSync
+      - ProcessRangeSyncResponse
+      next_state: initial_sync.processing_blocks
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/RangeSync.java
+        function: processResponse
+        lines:
+        - 133
+        - 140
+    - guard: IsRangeSyncPeerTimedOut
+      actions:
+      - UntrackActiveRangeSyncRequest
+      - UnmarkPeerBusyForRangeSync
+      - HandleRangeSyncTimeout
+      - PenalizePeer
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/RangeSync.java
+        function: handleTimeout
+        lines:
+        - 160
+        - 169
+  - id: initial_sync.processing_blocks
+    label: Processing Received Block Batch
+    category: Block Processing
+    transitions:
+    - guard: BlocksInBatchValid
+      actions:
+      - ProcessReceivedBlocks
+      - ApplyBlocksToForkChoice
+      - UpdateForkChoiceFromEL
+      next_state: initial_sync.checking_progress
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processReceivedBlocks
+        lines:
+        - 308
+        - 316
+    - guard: NOT BlocksInBatchValid
+      actions:
+      - PenalizePeerForInvalidResponse
+      - StopBatchProcessor
+      - StopBlockFetcher
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processReceivedBlocks
+        lines:
+        - 317
+        - 321
+  - id: initial_sync.checking_progress
+    label: Checking Sync Progress
+    category: Sync Management
+    transitions:
+    - guard: IsSyncTargetReached
+      actions:
+      - StopBlockFetcher
+      - StopBatchProcessor
+      - TransitionToRegularSync
+      next_state: initial_sync.backfilling_check
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: checkSyncProgress
+        lines:
+        - 270
+        - 277
+    - guard: NOT IsSyncTargetReached
+      actions:
+      - UpdateSyncProgress
+      next_state: initial_sync.starting_range_sync
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: checkSyncProgress
+        lines:
+        - 278
+        - 280
+  - id: initial_sync.backfilling_check
+    label: Checking Backfill Requirement
+    category: Sync Management
+    transitions:
+    - guard: ShouldBackfillHistoricalBlocks
+      actions:
+      - StartBackfillSync
+      next_state: initial_sync.backfilling_blocks
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: checkSyncProgress
+        lines:
+        - 282
+        - 284
+    - guard: NOT ShouldBackfillHistoricalBlocks
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: checkSyncProgress
+        lines:
+        - 285
+        - 287
+  - id: initial_sync.backfilling_blocks
+    label: Backfilling Historical Blocks
+    category: Sync Management
+    transitions:
+    - guard: IsBackfillComplete
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: startBackfill
+        lines:
+        - 295
+        - 296
+    - guard: 'TRUE'
+      actions:
+      - BackfillHistoricalBlocks
+      next_state: initial_sync.backfilling_blocks
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: startBackfill
+        lines:
+        - 297
+        - 298
+- id: regular_sync
+  name: Regular Sync
+  description: Maintains chain head via GossipSub. Subscribes to beacon_block, beacon_attestation,
+    beacon_aggregate_and_proof, etc. Validates received blocks (slot, proposer, BLS,
+    state transition), imports them, updates fork-choice. Handles missing parents
+    via BeaconBlocksByRoot. Falls back to range sync if too far behind.
+  mode: regular_sync
+  initial_state: regular_sync.listening_gossip
+  states:
+  - id: regular_sync.listening_gossip
+    label: Listening for Gossip Messages
+    category: Network I/O
+    transitions:
+    - guard: IsGossipMessageDecodable
+      actions:
+      - DecodeGossipMessage
+      next_state: regular_sync.validating_gossip_message
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/gossip/GossipSubManager.java
+        function: handleMessage
+        lines:
+        - 164
+        - 166
+    - guard: NOT IsGossipMessageDecodable
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/gossip/GossipSubManager.java
+        function: handleMessage
+        lines:
+        - 167
+        - 167
+  - id: regular_sync.validating_gossip_message
+    label: Pre-validating Gossip Message
+    category: Message Validation
+    transitions:
+    - guard: IsGossipMessageValidSignature
+      actions:
+      - ValidateGossipMessage
+      next_state: regular_sync.dispatch_gossip_type
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/gossip/GossipSubManager.java
+        function: handleMessage
+        lines:
+        - 172
+        - 174
+    - guard: NOT IsGossipMessageValidSignature
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/gossip/GossipSubManager.java
+        function: handleMessage
+        lines:
+        - 175
+        - 175
+  - id: regular_sync.dispatch_gossip_type
+    label: Dispatching Gossip Message by Type
+    category: Message Validation
+    transitions:
+    - guard: IsGossipBlockValid
+      actions:
+      - ValidateGossipBlock
+      next_state: regular_sync.process_block_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/gossip/GossipSubManager.java
+        function: handleMessage
+        lines:
+        - 179
+        - 181
+    - guard: IsGossipAttestationValid
+      actions:
+      - ValidateGossipAttestation
+      next_state: regular_sync.process_attestation_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/gossip/GossipSubManager.java
+        function: handleMessage
+        lines:
+        - 183
+        - 185
+    - guard: IsGossipAggregateAndProofValid
+      actions:
+      - ValidateGossipAggregateAndProof
+      next_state: regular_sync.process_aggregate_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/gossip/GossipSubManager.java
+        function: handleMessage
+        lines:
+        - 187
+        - 189
+    - guard: 'TRUE'
+      actions: []
+      next_state: regular_sync.process_other_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/gossip/GossipSubManager.java
+        function: handleMessage
+        lines:
+        - 191
+        - 191
+  - id: regular_sync.process_block_gossip
+    label: Processing Gossip Block
+    category: Block Processing
+    transitions:
+    - guard: IsBlockAlreadyKnown
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processGossipBlock
+        lines:
+        - 342
+        - 342
+    - guard: BlockParentMissing
+      actions:
+      - QueueBlockForProcessing
+      - RequestMissingBlocksByRoot
+      next_state: regular_sync.waiting_for_parent
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processGossipBlock
+        lines:
+        - 345
+        - 347
+    - guard: 'TRUE'
+      actions:
+      - QueueBlockForProcessing
+      next_state: regular_sync.import_block
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processGossipBlock
+        lines:
+        - 349
+        - 349
+  - id: regular_sync.process_attestation_gossip
+    label: Processing Gossip Attestation
+    category: Attestation Processing
+    transitions:
+    - guard: IsAttestationAlreadyKnown
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processGossipAttestation
+        lines:
+        - 357
+        - 357
+    - guard: 'TRUE'
+      actions:
+      - ProcessGossipAttestation
+      - UpdateForkChoiceOnAttestation
+      - PropagateGossipAttestation
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processGossipAttestation
+        lines:
+        - 358
+        - 360
+  - id: regular_sync.process_aggregate_gossip
+    label: Processing Gossip Aggregate
+    category: Attestation Processing
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - ProcessGossipAggregateAndProof
+      - PropagateGossipAggregateAndProof
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processGossipAggregateAndProof
+        lines:
+        - 365
+        - 366
+  - id: regular_sync.process_other_gossip
+    label: Processing Other Gossip Messages
+    category: Message Processing
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - ProcessGossipVoluntaryExit
+      - ProcessGossipProposerSlashing
+      - ProcessGossipAttesterSlashing
+      - ProcessGossipSyncCommitteeMessage
+      - ProcessGossipSignedContributionAndProof
+      - ProcessGossipLightClientOptimisticUpdate
+      - ProcessGossipLightClientFinalityUpdate
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processGossipMessage
+        lines:
+        - 371
+        - 377
+  - id: regular_sync.waiting_for_parent
+    label: Waiting for Missing Parent
+    category: Block Processing
+    transitions:
+    - guard: HasPendingBlocksAwaitingParents
+      actions: []
+      next_state: regular_sync.waiting_for_parent
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BlockProcessor.java
+        function: processBlock
+        lines:
+        - 160
+        - 160
+    - guard: NOT BlockParentMissing
+      actions: []
+      next_state: regular_sync.import_block
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BlockProcessor.java
+        function: processBlock
+        lines:
+        - 162
+        - 162
+  - id: regular_sync.import_block
+    label: Importing Valid Block
+    category: Block Processing
+    transitions:
+    - guard: IsBlockValid
+      actions:
+      - ImportGossipBlock
+      - UpdateForkChoiceOnBlock
+      - RecordBlockPropagationMetrics
+      next_state: regular_sync.check_sync_status
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BlockProcessor.java
+        function: processBlock
+        lines:
+        - 164
+        - 167
+    - guard: NOT IsBlockValid
+      actions:
+      - PenalizeGossipPeer
+      - InvalidateBlockAndDescendants
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BlockProcessor.java
+        function: processBlock
+        lines:
+        - 168
+        - 171
+  - id: regular_sync.check_sync_status
+    label: Checking Node Sync Status
+    category: Sync Management
+    transitions:
+    - guard: IsNodeBehindSyncTolerance
+      actions:
+      - SwitchToRangeSync
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: checkSyncProgress
+        lines:
+        - 270
+        - 272
+    - guard: NOT IsNodeBehindSyncTolerance
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: checkSyncProgress
+        lines:
+        - 273
+        - 273
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block via Beacon API or peer, verifies state root against weak subjectivity
+    checkpoint, initializes fork-choice from the anchor, syncs forward to head, then
+    optionally backfills historical blocks toward genesis (reverse range requests,
+    parent-child integrity only).
+  mode: checkpoint_sync
+  initial_state: checkpoint_sync.start
+  states:
+  - id: checkpoint_sync.start
+    label: Starting Checkpoint Sync
+    category: Setup
+    transitions:
+    - guard: IsInitialCheckpointSyncRequired
+      actions:
+      - TransitionToCheckpointSyncPhase
+      next_state: checkpoint_sync.fetching_checkpoint
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/BeaconChainController.java
+        function: start
+        lines:
+        - 108
+        - 110
+    - guard: 'TRUE'
+      actions: []
+      next_state: initial_sync.initializing
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/BeaconChainController.java
+        function: start
+        lines:
+        - 111
+        - 111
+  - id: checkpoint_sync.fetching_checkpoint
+    label: Fetching Checkpoint Block and State
+    category: Network I/O
+    transitions:
+    - guard: HasTrustedCheckpointSyncUrl
+      actions:
+      - FetchTrustedCheckpoint
+      - GetBlockAndStateForCheckpoint
+      next_state: checkpoint_sync.verifying_checkpoint
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/CheckpointSyncService.java
+        function: start
+        lines:
+        - 89
+        - 91
+    - guard: IsTrustedCheckpointAvailable
+      actions:
+      - FetchCheckpointAndState
+      next_state: checkpoint_sync.verifying_checkpoint
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/CheckpointSyncService.java
+        function: start
+        lines:
+        - 92
+        - 93
+    - guard: 'TRUE'
+      actions: []
+      next_state: checkpoint_sync.fetching_checkpoint
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/CheckpointSyncService.java
+        function: start
+        lines:
+        - 94
+        - 94
+  - id: checkpoint_sync.verifying_checkpoint
+    label: Verifying Checkpoint
+    category: Validation
+    transitions:
+    - guard: IsCheckpointVerified
+      actions:
+      - VerifyCheckpointSignature
+      - StoreAnchorBlockAndState
+      - StoreCheckpointData
+      next_state: checkpoint_sync.initializing_forkchoice
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/CheckpointSyncService.java
+        function: verifyCheckpoint
+        lines:
+        - 107
+        - 110
+    - guard: 'TRUE'
+      actions:
+      - PenalizePeerForInvalidResponse
+      - FetchTrustedCheckpoint
+      next_state: checkpoint_sync.fetching_checkpoint
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/CheckpointSyncService.java
+        function: verifyCheckpoint
+        lines:
+        - 111
+        - 113
+  - id: checkpoint_sync.initializing_forkchoice
+    label: Initializing ForkChoice
+    category: Fork Choice
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - InitializeForkChoiceFromCheckpoint
+      next_state: checkpoint_sync.syncing_forward
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/CheckpointSyncService.java
+        function: initializeForkChoice
+        lines:
+        - 121
+        - 121
+  - id: checkpoint_sync.syncing_forward
+    label: Syncing Forward from Checkpoint
+    category: Sync Management
+    transitions:
+    - guard: IsSyncTargetReached
+      actions:
+      - SyncForwardFromCheckpoint
+      - StopRangeSync
+      - FinalizeCheckpointSync
+      next_state: checkpoint_sync.backfilling_check
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/CheckpointSyncService.java
+        function: syncForward
+        lines:
+        - 130
+        - 133
+    - guard: 'TRUE'
+      actions:
+      - StartRangeSync
+      next_state: initial_sync.starting_range_sync
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/CheckpointSyncService.java
+        function: syncForward
+        lines:
+        - 128
+        - 128
+  - id: checkpoint_sync.backfilling_check
+    label: Checking Backfill Requirement
+    category: Sync Management
+    transitions:
+    - guard: ShouldBackfillHistoricalBlocks
+      actions:
+      - StartBackfillSync
+      next_state: initial_sync.backfilling_blocks
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/CheckpointSyncService.java
+        function: finalizeCheckpointSync
+        lines:
+        - 139
+        - 140
+    - guard: NOT ShouldBackfillHistoricalBlocks
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/CheckpointSyncService.java
+        function: finalizeCheckpointSync
+        lines:
+        - 141
+        - 142
+- id: attestation_generate
+  name: Attestation Generation
+  description: 'Validator attestation duty: fetch committee assignment, wait until
+    1/3 into slot (4s), get attestation data (source/target/head), build Attestation
+    with committee bit, sign with BLS key (slashing protection), publish to attestation
+    subnet.'
+  mode: validator_duty
+  initial_state: attestation_generate.awaiting_duty
+  states:
+  - id: attestation_generate.awaiting_duty
+    label: Awaiting Attester Duty
+    category: Duty Management
+    transitions:
+    - guard: HasAttesterDuty
+      actions:
+      - FetchAttesterDuties
+      next_state: attestation_generate.waiting_for_time
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AttestationProductionDuty.java
+        function: performDuty
+        lines:
+        - 58
+        - 60
+    - guard: NOT HasAttesterDuty
+      actions:
+      - MonitorAttestationDuties
+      next_state: attestation_generate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AttestationProductionDuty.java
+        function: performDuty
+        lines:
+        - 61
+        - 63
+  - id: attestation_generate.waiting_for_time
+    label: Waiting for Attestation Production Time
+    category: Time Management
+    transitions:
+    - guard: ShouldProduceAttestation
+      actions:
+      - WaitUntilAttestationProductionTime
+      next_state: attestation_generate.preparing_data
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AttestationProductionDuty.java
+        function: performDuty
+        lines:
+        - 65
+        - 67
+    - guard: 'TRUE'
+      actions:
+      - ScheduleAttestationProduction
+      next_state: attestation_generate.waiting_for_time
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AttestationProductionDuty.java
+        function: performDuty
+        lines:
+        - 68
+        - 70
+  - id: attestation_generate.preparing_data
+    label: Preparing Attestation Data
+    category: Attestation Building
+    transitions:
+    - guard: IsAttestationDataReady
+      actions:
+      - BuildAttestationData
+      next_state: attestation_generate.signing
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AttestationProductionDuty.java
+        function: buildAttestation
+        lines:
+        - 79
+        - 81
+    - guard: NOT IsAttestationDataReady
+      actions:
+      - ClearCollectedAttestations
+      next_state: attestation_generate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AttestationProductionDuty.java
+        function: buildAttestation
+        lines:
+        - 82
+        - 84
+  - id: attestation_generate.signing
+    label: Signing Attestation
+    category: Cryptographic Operations
+    transitions:
+    - guard: IsAttestationSlashingProtected
+      actions:
+      - SignAttestation
+      - RecordAttestationSlashingProtection
+      next_state: attestation_generate.publishing
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AttestationProductionDuty.java
+        function: signAttestation
+        lines:
+        - 93
+        - 96
+    - guard: NOT IsAttestationSlashingProtected
+      actions: []
+      next_state: attestation_generate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AttestationProductionDuty.java
+        function: signAttestation
+        lines:
+        - 97
+        - 97
+  - id: attestation_generate.publishing
+    label: Publishing Attestation
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishAttestationToSubnet
+      - PublishAttestationToGossip
+      - UpdateLatestAttestedSlot
+      next_state: attestation_generate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AttestationProductionDuty.java
+        function: publishAttestation
+        lines:
+        - 105
+        - 108
+- id: block_generate
+  name: Block Generation
+  description: 'Validator block proposal: fetch proposer duties, call engine_forkchoiceUpdated
+    (payloadAttributes) to start EL payload building, call engine_getPayload to retrieve
+    payload, assemble full beacon block (attestations, deposits, slashings, sync aggregate,
+    execution payload, blob KZG commitments), sign with proposer key (slashing protection),
+    broadcast via gossip.'
+  mode: validator_duty
+  initial_state: block_generate.awaiting_duty
+  states:
+  - id: block_generate.awaiting_duty
+    label: Awaiting Proposer Duty
+    category: Duty Management
+    transitions:
+    - guard: HasProposerDuty
+      actions:
+      - FetchProposerDuties
+      next_state: block_generate.waiting_for_time
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: performDuty
+        lines:
+        - 58
+        - 60
+    - guard: NOT HasProposerDuty
+      actions:
+      - MonitorProposerDuties
+      next_state: block_generate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: performDuty
+        lines:
+        - 61
+        - 63
+  - id: block_generate.waiting_for_time
+    label: Waiting for Block Proposal Time
+    category: Time Management
+    transitions:
+    - guard: ShouldProposeBlock
+      actions:
+      - WaitUntilBlockProposalTime
+      next_state: block_generate.preparing_el_payload
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: performDuty
+        lines:
+        - 65
+        - 67
+    - guard: 'TRUE'
+      actions:
+      - ScheduleBlockProposal
+      next_state: block_generate.waiting_for_time
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: performDuty
+        lines:
+        - 68
+        - 70
+  - id: block_generate.preparing_el_payload
+    label: Preparing EL Payload Attributes
+    category: Execution Layer Interaction
+    transitions:
+    - guard: IsELReadyForPayloadAttributes
+      actions:
+      - NotifyELForkchoiceUpdated
+      - SetExecutionPayloadAttributes
+      next_state: block_generate.awaiting_el_payload
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: preparePayloadAttributes
+        lines:
+        - 79
+        - 82
+    - guard: NOT IsELReadyForPayloadAttributes
+      actions:
+      - ResetOptimisticSyncState
+      next_state: block_generate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: preparePayloadAttributes
+        lines:
+        - 83
+        - 85
+  - id: block_generate.awaiting_el_payload
+    label: Awaiting EL Payload
+    category: Execution Layer Interaction
+    transitions:
+    - guard: IsExecutionPayloadAvailable
+      actions:
+      - RetrieveExecutionPayload
+      next_state: block_generate.assembling_block
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: getExecutionPayload
+        lines:
+        - 94
+        - 96
+    - guard: NOT IsExecutionPayloadAvailable
+      actions:
+      - ResetOptimisticSyncState
+      next_state: block_generate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: getExecutionPayload
+        lines:
+        - 97
+        - 99
+  - id: block_generate.assembling_block
+    label: Assembling Beacon Block
+    category: Block Building
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - AssembleBeaconBlock
+      - SelectAttestationsForBlock
+      - IncludeAttestationsInBlock
+      - IncludeSyncAggregateInBlock
+      - SelectDepositsForBlock
+      - InsertVoluntaryExitsIntoBlock
+      - InsertProposerSlashingsIntoBlock
+      - InsertAttesterSlashingsIntoBlock
+      - InsertBlsToExecutionChangesIntoBlock
+      - AddBlobsToBlock
+      next_state: block_generate.signing
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: assembleBlock
+        lines:
+        - 108
+        - 118
+  - id: block_generate.signing
+    label: Signing Beacon Block
+    category: Cryptographic Operations
+    transitions:
+    - guard: IsBlockSlashingProtected
+      actions:
+      - SignBeaconBlock
+      - RecordBlockSlashingProtection
+      - UpdateLatestProposedSlot
+      next_state: block_generate.publishing
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: signBlock
+        lines:
+        - 127
+        - 131
+    - guard: NOT IsBlockSlashingProtected
+      actions: []
+      next_state: block_generate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: signBlock
+        lines:
+        - 132
+        - 132
+  - id: block_generate.publishing
+    label: Publishing Beacon Block
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishBeaconBlock
+      - UpdateLatestProposedSlot
+      next_state: block_generate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/BlockProductionDuty.java
+        function: publishBlock
+        lines:
+        - 140
+        - 142
+- id: aggregate
+  name: Attestation Aggregation
+  description: 'Aggregator role: check VRF-based aggregator selection on slot signature,
+    subscribe to committee attestation subnet, wait until 2/3 into slot (8s), collect
+    individual attestations, compute AggregateAndProof (bitwise-OR bits + BLS signature
+    combination), sign, publish to global beacon_aggregate_and_proof gossip topic.'
+  mode: validator_duty
+  initial_state: aggregate.awaiting_duty
+  states:
+  - id: aggregate.awaiting_duty
+    label: Awaiting Aggregator Duty
+    category: Duty Management
+    transitions:
+    - guard: HasAggregatorDuties
+      actions:
+      - FetchAggregatorDuties
+      next_state: aggregate.checking_selection
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: performDuty
+        lines:
+        - 60
+        - 62
+    - guard: NOT HasAggregatorDuties
+      actions:
+      - MonitorAggregatorDuties
+      - ClearCollectedAttestations
+      next_state: aggregate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: performDuty
+        lines:
+        - 63
+        - 66
+  - id: aggregate.checking_selection
+    label: Checking Aggregator Selection
+    category: Committee Management
+    transitions:
+    - guard: IsAggregatorForSubnet
+      actions:
+      - SubscribeToAttestationSubnet
+      - MonitorAttestationSubnet
+      next_state: aggregate.waiting_for_time
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: checkSelection
+        lines:
+        - 75
+        - 78
+    - guard: NOT IsAggregatorForSubnet
+      actions:
+      - UnsubscribeFromAttestationSubnet
+      next_state: aggregate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: checkSelection
+        lines:
+        - 79
+        - 81
+  - id: aggregate.waiting_for_time
+    label: Waiting for Aggregation Time
+    category: Time Management
+    transitions:
+    - guard: ShouldAggregateAttestations
+      actions:
+      - WaitUntilAggregationTime
+      next_state: aggregate.collecting_attestations
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: performDuty
+        lines:
+        - 83
+        - 85
+    - guard: 'TRUE'
+      actions:
+      - ScheduleAggregationProduction
+      next_state: aggregate.waiting_for_time
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: performDuty
+        lines:
+        - 86
+        - 88
+  - id: aggregate.collecting_attestations
+    label: Collecting Individual Attestations
+    category: Attestation Processing
+    transitions:
+    - guard: HasIndividualAttestationsForAggregation
+      actions:
+      - CollectIndividualAttestations
+      next_state: aggregate.combining_signatures
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: collectAttestations
+        lines:
+        - 97
+        - 99
+    - guard: NOT HasIndividualAttestationsForAggregation
+      actions:
+      - ClearCollectedAttestations
+      next_state: aggregate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: collectAttestations
+        lines:
+        - 100
+        - 102
+  - id: aggregate.combining_signatures
+    label: Combining Attestation Signatures
+    category: Attestation Processing
+    transitions:
+    - guard: SufficientAttestationsForAggregation
+      actions:
+      - CombineAttestationsIntoAggregate
+      - PrepareAggregateAndProof
+      - CombineAttestationSignatures
+      next_state: aggregate.signing
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: combineAttestations
+        lines:
+        - 111
+        - 115
+    - guard: NOT SufficientAttestationsForAggregation
+      actions:
+      - ClearCollectedAttestations
+      next_state: aggregate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: combineAttestations
+        lines:
+        - 116
+        - 118
+  - id: aggregate.signing
+    label: Signing Aggregate and Proof
+    category: Cryptographic Operations
+    transitions:
+    - guard: IsAggregateSlashingProtected
+      actions:
+      - SignAggregateAndProof
+      - RecordAggregateAndProofSlashingProtection
+      next_state: aggregate.publishing
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: signAggregate
+        lines:
+        - 127
+        - 130
+    - guard: NOT IsAggregateSlashingProtected
+      actions: []
+      next_state: aggregate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: signAggregate
+        lines:
+        - 131
+        - 131
+  - id: aggregate.publishing
+    label: Publishing Aggregate and Proof
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishAggregateAndProof
+      next_state: aggregate.awaiting_duty
+      evidence:
+        file: validator/client/src/main/java/org/ethereum/beacon/validator/duties/AggregateProductionDuty.java
+        function: publishAggregate
+        lines:
+        - 139
+        - 139
+- id: execute_layer_relation
+  name: Execution Layer Relation
+  description: 'CL↔EL via Engine API: (a) engine_newPayload sends execution payload
+    for validation → VALID/INVALID/SYNCING; (b) engine_forkchoiceUpdated notifies
+    EL of head/safe/finalized (optionally triggers payload building); (c) optimistic
+    sync when EL is syncing — import blocks without full EL validation; (d) on INVALID,
+    invalidate block + descendants and rollback fork-choice head.'
+  mode: el_interaction
+  initial_state: execute_layer_relation.monitor_el_status
+  states:
+  - id: execute_layer_relation.monitor_el_status
+    label: Monitoring EL Status
+    category: EL Health
+    transitions:
+    - guard: ExecutionClientAvailable
+      actions:
+      - SendELHeartbeat
+      next_state: execute_layer_relation.update_forkchoice
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: updateState
+        lines:
+        - 120
+        - 122
+    - guard: IsELClientOffline
+      actions: []
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: updateState
+        lines:
+        - 123
+        - 123
+  - id: execute_layer_relation.update_forkchoice
+    label: Updating EL Forkchoice
+    category: Engine API Call
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - NotifyExecutionLayerForkchoiceUpdated
+      next_state: execute_layer_relation.awaiting_fcu_response
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: onForkChoiceUpdated
+        lines:
+        - 136
+        - 136
+  - id: execute_layer_relation.awaiting_fcu_response
+    label: Awaiting ForkchoiceUpdated Response
+    category: Engine API Call
+    transitions:
+    - guard: IsExecutionPayloadStatusValid
+      actions:
+      - SetExecutionPayloadStatus
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: handleForkChoiceUpdatedResult
+        lines:
+        - 156
+        - 158
+    - guard: IsExecutionPayloadStatusSyncing
+      actions:
+      - SetExecutionPayloadStatus
+      - ResetOptimisticSyncState
+      next_state: execute_layer_relation.handle_optimistic_block
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: handleForkChoiceUpdatedResult
+        lines:
+        - 159
+        - 162
+    - guard: IsExecutionPayloadInvalid
+      actions:
+      - SetExecutionPayloadStatus
+      next_state: execute_layer_relation.handle_invalid_payload
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: handleForkChoiceUpdatedResult
+        lines:
+        - 163
+        - 165
+    - guard: 'TRUE'
+      actions:
+      - SetExecutionPayloadStatus
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: handleForkChoiceUpdatedResult
+        lines:
+        - 166
+        - 168
+  - id: execute_layer_relation.send_new_payload
+    label: Sending New Payload to EL
+    category: Engine API Call
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - SendNewPayloadToEL
+      next_state: execute_layer_relation.process_payload_status
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: onNewPayload
+        lines:
+        - 179
+        - 179
+  - id: execute_layer_relation.process_payload_status
+    label: Processing New Payload Status
+    category: Engine API Response
+    transitions:
+    - guard: IsExecutionPayloadKnownValid
+      actions:
+      - SetExecutionPayloadStatus
+      - ConfirmOptimisticBlock
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: handleNewPayloadResult
+        lines:
+        - 193
+        - 196
+    - guard: IsExecutionPayloadPendingValidation
+      actions:
+      - SetExecutionPayloadStatus
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: handleNewPayloadResult
+        lines:
+        - 197
+        - 199
+    - guard: IsExecutionPayloadInvalid
+      actions:
+      - SetExecutionPayloadStatus
+      next_state: execute_layer_relation.handle_invalid_payload
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: handleNewPayloadResult
+        lines:
+        - 200
+        - 202
+    - guard: IsExecutionPayloadStatusSyncing
+      actions:
+      - SetExecutionPayloadStatus
+      next_state: execute_layer_relation.handle_optimistic_block
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: handleNewPayloadResult
+        lines:
+        - 203
+        - 205
+  - id: execute_layer_relation.handle_optimistic_block
+    label: Handling Optimistic Block
+    category: Optimistic Sync
+    transitions:
+    - guard: IsRangeSyncOptimistic
+      actions:
+      - MarkBlockOptimistic
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processOptimisticBlock
+        lines:
+        - 329
+        - 331
+    - guard: BlockOptimistic
+      actions:
+      - MarkBlockOptimistic
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processOptimisticBlock
+        lines:
+        - 332
+        - 334
+    - guard: 'TRUE'
+      actions: []
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon/sync/src/main/java/org/ethereum/beacon/sync/BeaconSyncService.java
+        function: processOptimisticBlock
+        lines:
+        - 335
+        - 335
+  - id: execute_layer_relation.handle_invalid_payload
+    label: Handling Invalid Payload
+    category: Error Recovery
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - InvalidateBlockAndDescendants
+      - TriggerReorgOnInvalidPayload
+      next_state: execute_layer_relation.monitor_el_status
+      evidence:
+        file: beacon/chain/src/main/java/org/ethereum/beacon/chain/ExecutionLayerService.java
+        function: handleInvalidPayload
+        lines:
+        - 215
+        - 217
+_iteration: 6

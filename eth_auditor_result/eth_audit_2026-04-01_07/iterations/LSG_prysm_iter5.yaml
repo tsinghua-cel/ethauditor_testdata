@@ -1,0 +1,1800 @@
+version: 1
+client: prysm
+generated_at: '2023-11-20T12:00:00Z'
+guards: []
+actions: []
+workflows:
+- id: initial_sync
+  name: initial_sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: active
+  initial_state: initial_sync.initializing
+  states:
+  - id: initial_sync.initializing
+    label: Initializing Range Sync
+    category: Setup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - InitializeSyncState
+      next_state: initial_sync.selecting_peer
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/initializing.go
+        function: InitializeRangeSync
+        lines:
+        - 0
+  - id: initial_sync.selecting_peer
+    label: Selecting Peer for Range Request
+    category: Peer Management
+    transitions:
+    - guard: IsNodeShuttingDown
+      actions:
+      - LogErrorMessage
+      next_state: initial_sync.finalizing
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/selecting_peer.go
+        function: SelectPeerForRangeRequest
+        lines:
+        - 0
+    - guard: HasSufficientSyncPeers
+      actions:
+      - FindSyncPeer
+      - RequestBlocksFromBestPeer
+      - TrackRangeSyncRequest
+      next_state: initial_sync.requesting_range
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/selecting_peer.go
+        function: SelectPeerForRangeRequest
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - PenalizePeerRangeSyncScore
+      - IncrementRangeSyncAttemptCount
+      next_state: initial_sync.selecting_peer
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/selecting_peer.go
+        function: SelectPeerForRangeRequest
+        lines:
+        - 0
+  - id: initial_sync.requesting_range
+    label: Requesting Blocks by Range
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - RequestBlocksByRange
+      - TrackRangeSyncRequest
+      next_state: initial_sync.waiting_for_response
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/requesting_range.go
+        function: RequestBlocksByRange
+        lines:
+        - 0
+  - id: initial_sync.waiting_for_response
+    label: Waiting for Range Sync Response
+    category: Network I/O
+    transitions:
+    - guard: IsRangeSyncRequestTimedOut
+      actions:
+      - HandleRangeSyncTimeout
+      - MarkRangeSyncRequestFailed
+      - PenalizePeerRangeSyncTimeout
+      next_state: initial_sync.handling_stalled_request
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/waiting_for_response.go
+        function: WaitForRangeSyncResponse
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - MarkRangeSyncRequestComplete
+      - AddBlockToRangeSyncBatch
+      - UpdatePeerRangeSyncStatus
+      next_state: initial_sync.processing_response
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/waiting_for_response.go
+        function: WaitForRangeSyncResponse
+        lines:
+        - 0
+  - id: initial_sync.processing_response
+    label: Processing Range Sync Response
+    category: Data Processing
+    transitions:
+    - guard: IsRangeSyncResponseSuccessful
+      actions:
+      - AddBlockToRangeSyncBatch
+      - UpdateSyncProgressMetrics
+      next_state: initial_sync.validating_batch
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/processing_response.go
+        function: ProcessRangeSyncResponse
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - HandleRangeSyncResponseError
+      - PenalizePeerRangeSyncScore
+      next_state: initial_sync.handling_stalled_request
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/processing_response.go
+        function: ProcessRangeSyncResponse
+        lines:
+        - 0
+  - id: initial_sync.validating_batch
+    label: Validating Block Batch
+    category: Validation
+    transitions:
+    - guard: IsRangeSyncBatchValid AND IsBlockImportedSuccessfully
+      actions:
+      - ProcessRangeSyncBlockBatch
+      - UpdateSyncProgressMetrics
+      - ImportBlock
+      - IncRangeSyncBlocksAcceptedMetric
+      next_state: initial_sync.applying_batch
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/validating_batch.go
+        function: ValidateBlockBatch
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - PenalizePeer
+      - RetryRangeSyncRequest
+      - ClearRangeSyncPendingRequests
+      next_state: initial_sync.handling_stalled_request
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/validating_batch.go
+        function: ValidateBlockBatch
+        lines:
+        - 0
+  - id: initial_sync.applying_batch
+    label: Applying Blocks to Chain
+    category: State Transition
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - ApplyBlocks
+      - UpdateForkChoiceWithBlock
+      - UpdateChainHeadFromRangeSync
+      - FinalizeRangeSyncBatch
+      next_state: initial_sync.checking_completion
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/applying_batch.go
+        function: ApplyBlocksToChain
+        lines:
+        - 0
+  - id: initial_sync.handling_stalled_request
+    label: Handling Stalled Request
+    category: Error Handling
+    transitions:
+    - guard: IsRangeSyncRetryLimitExceeded
+      actions:
+      - PenalizePeer
+      - ResetRangeSync
+      next_state: initial_sync.selecting_peer
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/handling_stalled_request.go
+        function: HandleStalledRequest
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - RetryRangeSyncRequest
+      - PruneStalledRangeSyncRequests
+      next_state: initial_sync.selecting_peer
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/handling_stalled_request.go
+        function: HandleStalledRequest
+        lines:
+        - 0
+  - id: initial_sync.checking_completion
+    label: Checking Sync Completion
+    category: Progress Monitoring
+    transitions:
+    - guard: IsNodeShuttingDown
+      actions:
+      - LogErrorMessage
+      next_state: initial_sync.finalizing
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/checking_completion.go
+        function: CheckSyncCompletion
+        lines:
+        - 0
+    - guard: IsSyncTargetReached
+      actions:
+      - FinalizeSyncProgress
+      - MarkCheckpointSyncComplete
+      - TransitionToRegularSync
+      next_state: initial_sync.transitioning_to_regular_sync
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/checking_completion.go
+        function: CheckSyncCompletion
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - UpdateSyncCurrentSlot
+      - UpdateSyncTargetSlot
+      next_state: initial_sync.selecting_peer
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/checking_completion.go
+        function: CheckSyncCompletion
+        lines:
+        - 0
+  - id: initial_sync.transitioning_to_regular_sync
+    label: Transitioning to Regular Sync
+    category: Mode Change
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - TransitionToRegularSync
+      - ExitOptimisticSyncMode
+      - FinalizeSyncProgress
+      next_state: initial_sync.finalizing
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/transitioning_to_regular_sync.go
+        function: TransitionToRegularSync
+        lines:
+        - 0
+  - id: initial_sync.finalizing
+    label: Finalizing Initial Sync
+    category: Termination
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - ExitOptimisticSyncMode
+      next_state: initial_sync.finalizing
+      evidence:
+        file: prysm/beacon/workflow/initial_sync/finalizing.go
+        function: FinalizeInitialSync
+        lines:
+        - 0
+- id: regular_sync
+  name: regular_sync
+  description: Maintains chain head via GossipSub. Subscribes to beacon_block, beacon_attestation,
+    beacon_aggregate_and_proof, etc. Validates received blocks (slot, proposer, BLS,
+    state transition), imports them, updates fork-choice. Handles missing parents
+    via BeaconBlocksByRoot. Falls back to range sync if too far behind.
+  mode: active
+  initial_state: regular_sync.initializing
+  states:
+  - id: regular_sync.initializing
+    label: Initializing Regular Sync
+    category: Setup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - SubscribeGossipTopics
+      - TransitionToRegularSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/initializing.go
+        function: InitializeRegularSync
+        lines:
+        - 0
+  - id: regular_sync.listening_gossip
+    label: Listening for Gossip Messages
+    category: Network I/O
+    transitions:
+    - guard: IsNodeShuttingDown
+      actions:
+      - LogErrorMessage
+      next_state: regular_sync.finalizing
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/listening_gossip.go
+        function: ListenForGossipMessages
+        lines:
+        - 0
+    - guard: IsGossipBlockValid
+      actions:
+      - DecodeGossipMessage
+      - RecordGossipMessageId
+      - IncAcceptedGossipBlocksMetric
+      next_state: regular_sync.processing_gossip_block
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/listening_gossip.go
+        function: ListenForGossipMessages
+        lines:
+        - 0
+    - guard: IsGossipAttestationValid
+      actions:
+      - DecodeGossipMessage
+      - RecordGossipMessageId
+      next_state: regular_sync.processing_gossip_attestation
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/listening_gossip.go
+        function: ListenForGossipMessages
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - DropGossipMessage
+      - IncInvalidGossipBlocksMetric
+      - PenalizePeer
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/listening_gossip.go
+        function: ListenForGossipMessages
+        lines:
+        - 0
+  - id: regular_sync.processing_gossip_block
+    label: Processing Gossip Block
+    category: Data Processing
+    transitions:
+    - guard: IsGossipBlockValid
+      actions:
+      - AddGossipBlockToCache
+      - EnqueueBlockForProcessing
+      next_state: regular_sync.queuing_block_for_import
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/processing_gossip_block.go
+        function: ProcessGossipBlock
+        lines:
+        - 0
+    - guard: IsGossipBlockQueueFull
+      actions:
+      - DropGossipMessage
+      - IncRejectedGossipBlocksMetric
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/processing_gossip_block.go
+        function: ProcessGossipBlock
+        lines:
+        - 0
+    - guard: IsBlockParentMissing
+      actions:
+      - RequestBlockByRoot
+      - AddGossipBlockToCache
+      next_state: regular_sync.requesting_missing_parent
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/processing_gossip_block.go
+        function: ProcessGossipBlock
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - IncInvalidGossipBlocksMetric
+      - IncRejectedGossipBlocksMetric
+      - IncAlreadyKnownGossipBlocksMetric
+      - DropGossipMessage
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/processing_gossip_block.go
+        function: ProcessGossipBlock
+        lines:
+        - 0
+  - id: regular_sync.queuing_block_for_import
+    label: Queuing Block for Import
+    category: Queue Management
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - EnqueueBlockForProcessing
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/queuing_block_for_import.go
+        function: QueueBlockForImport
+        lines:
+        - 0
+  - id: regular_sync.importing_block
+    label: Importing Block into Chain
+    category: Block Processing
+    transitions:
+    - guard: IsBlockImportedSuccessfully
+      actions:
+      - ProcessBeaconBlockInChain
+      - UpdateForkChoiceWithBlock
+      next_state: regular_sync.updating_forkchoice
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/importing_block.go
+        function: ImportBlockIntoChain
+        lines:
+        - 0
+    - guard: IsBlockInvalid
+      actions:
+      - InvalidateBlock
+      - InvalidateBlockAndDescendants
+      - RemoveBlockFromProcessingQueue
+      - PenalizePeer
+      next_state: regular_sync.handling_block_import_failure
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/importing_block.go
+        function: ImportBlockIntoChain
+        lines:
+        - 0
+    - guard: IsBlockParentMissing
+      actions:
+      - RequestMissingParentBlock
+      - RemoveBlockFromProcessingQueue
+      next_state: regular_sync.requesting_missing_parent
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/importing_block.go
+        function: ImportBlockIntoChain
+        lines:
+        - 0
+    - guard: IsExecutionClientOffline
+      actions:
+      - InvalidateBlock
+      - HandleInvalidPayloadStatus
+      - RemoveBlockFromProcessingQueue
+      next_state: regular_sync.handling_block_import_failure
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/importing_block.go
+        function: ImportBlockIntoChain
+        lines:
+        - 0
+  - id: regular_sync.updating_forkchoice
+    label: Updating Fork Choice
+    category: Fork Choice
+    transitions:
+    - guard: IsBlockImportedSuccessfully
+      actions:
+      - UpdateForkChoiceWithBlock
+      - NotifyExecutionClientOfForkChoiceUpdate
+      - UpdateForkchoiceJustified
+      - UpdateForkchoiceFinalized
+      - IncAcceptedGossipBlocksMetric
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/updating_forkchoice.go
+        function: UpdateForkChoice
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - UpdateForkchoiceHead
+      - UpdateForkchoiceJustified
+      - UpdateForkchoiceFinalized
+      - UpdateForkChoiceWithBlock
+      - UpdateSyncStatus
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/updating_forkchoice.go
+        function: UpdateForkChoice
+        lines:
+        - 0
+  - id: regular_sync.requesting_missing_parent
+    label: Requesting Missing Parent Block
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - RequestBlockByRoot
+      next_state: regular_sync.waiting_for_parent_block
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/requesting_missing_parent.go
+        function: RequestMissingParentBlock
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - RemoveBlockLookupRequest
+      - PenalizePeer
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/requesting_missing_parent.go
+        function: RequestMissingParentBlock
+        lines:
+        - 0
+  - id: regular_sync.waiting_for_parent_block
+    label: Waiting for Parent Block
+    category: Block Processing
+    transitions:
+    - guard: IsBlockLookupRequestStalled
+      actions:
+      - RemoveBlockLookupRequest
+      - PenalizePeer
+      - LogErrorMessage
+      next_state: regular_sync.handling_block_import_failure
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/waiting_for_parent_block.go
+        function: WaitForParentBlock
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - ProcessCachedGossipBlock
+      next_state: regular_sync.processing_gossip_block
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/waiting_for_parent_block.go
+        function: WaitForParentBlock
+        lines:
+        - 0
+  - id: regular_sync.processing_gossip_attestation
+    label: Processing Gossip Attestation
+    category: Data Processing
+    transitions:
+    - guard: IsGossipAttestationValid
+      actions:
+      - ProcessIndividualAttestation
+      - RecordKnownAttestation
+      next_state: regular_sync.adding_attestation_to_pool
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/processing_gossip_attestation.go
+        function: ProcessGossipAttestation
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - DropGossipMessage
+      - IncrementInvalidGossipAttestationsMetric
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/processing_gossip_attestation.go
+        function: ProcessGossipAttestation
+        lines:
+        - 0
+  - id: regular_sync.adding_attestation_to_pool
+    label: Adding Attestation to Pool
+    category: Attestation Management
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - AddAttestationToPool
+      - NotifyAttestationProcessing
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/adding_attestation_to_pool.go
+        function: AddAttestationToPool
+        lines:
+        - 0
+  - id: regular_sync.handling_block_import_failure
+    label: Handling Block Import Failure
+    category: Error Handling
+    transitions:
+    - guard: IsOptimisticBlockCountUnderLimit
+      actions:
+      - RemoveBlockFromProcessingQueue
+      - InvalidateBlockAndDescendants
+      - ClearOptimisticBlocks
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/handling_block_import_failure.go
+        function: HandleBlockImportFailure
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - ResetRangeSync
+      - InvalidateBlockAndDescendants
+      next_state: regular_sync.falling_back_to_range_sync
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/handling_block_import_failure.go
+        function: HandleBlockImportFailure
+        lines:
+        - 0
+  - id: regular_sync.falling_back_to_range_sync
+    label: Falling Back to Range Sync
+    category: Mode Change
+    transitions:
+    - guard: ShouldFallBackToRangeSync
+      actions:
+      - StartRangeSync
+      - UpdateSyncStatus
+      next_state: initial_sync.initializing
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/falling_back_to_range_sync.go
+        function: FallbackToRangeSync
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/falling_back_to_range_sync.go
+        function: FallbackToRangeSync
+        lines:
+        - 0
+  - id: regular_sync.finalizing
+    label: Finalizing Regular Sync
+    category: Termination
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: regular_sync.finalizing
+      evidence:
+        file: prysm/beacon/workflow/regular_sync/finalizing.go
+        function: FinalizeRegularSync
+        lines:
+        - 0
+- id: checkpoint_sync
+  name: checkpoint_sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block via Beacon API or peer, verifies state root against weak subjectivity
+    checkpoint, initializes fork-choice from the anchor, syncs forward to head, then
+    optionally backfills historical blocks toward genesis (reverse range requests,
+    parent-child integrity only).
+  mode: active
+  initial_state: checkpoint_sync.initializing
+  states:
+  - id: checkpoint_sync.initializing
+    label: Initializing Checkpoint Sync
+    category: Setup
+    transitions:
+    - guard: IsNodeShuttingDown
+      actions:
+      - LogErrorMessage
+      next_state: checkpoint_sync.finalizing
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/initializing.go
+        function: InitializeCheckpointSync
+        lines:
+        - 0
+    - guard: IsCheckpointSyncEnabled
+      actions:
+      - InitializeSyncState
+      - SetCheckpointAnchor
+      next_state: checkpoint_sync.fetching_checkpoint
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/initializing.go
+        function: InitializeCheckpointSync
+        lines:
+        - 0
+  - id: checkpoint_sync.fetching_checkpoint
+    label: Fetching Checkpoint Block and State
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - FetchCheckpointBlockAndState
+      - ReportCheckpointSyncProgress
+      next_state: checkpoint_sync.verifying_checkpoint
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/fetching_checkpoint.go
+        function: FetchCheckpointBlockAndState
+        lines:
+        - 0
+    - guard: IsCheckpointSyncAttemptLimitExceeded
+      actions:
+      - HandleCheckpointFetchFailure
+      - FailCheckpointVerification
+      next_state: checkpoint_sync.handling_failure
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/fetching_checkpoint.go
+        function: FetchCheckpointBlockAndState
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - FetchCheckpointFromAPI
+      - FetchCheckpointFromPeers
+      - IncrementCheckpointSyncAttempt
+      next_state: checkpoint_sync.fetching_checkpoint
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/fetching_checkpoint.go
+        function: FetchCheckpointBlockAndState
+        lines:
+        - 0
+  - id: checkpoint_sync.verifying_checkpoint
+    label: Verifying Checkpoint
+    category: Validation
+    transitions:
+    - guard: CheckpointBlockIsValid
+      actions:
+      - VerifyCheckpoint
+      - ValidateCheckpointSignature
+      - ValidateCheckpointStateContent
+      next_state: checkpoint_sync.initializing_forkchoice
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/verifying_checkpoint.go
+        function: VerifyCheckpoint
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - FailCheckpointVerification
+      - SetCheckpointSyncFailureReason
+      next_state: checkpoint_sync.handling_failure
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/verifying_checkpoint.go
+        function: VerifyCheckpoint
+        lines:
+        - 0
+  - id: checkpoint_sync.initializing_forkchoice
+    label: Initializing Fork Choice
+    category: Fork Choice
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - InitializeForkChoiceFromCheckpoint
+      - StoreCheckpointAnchor
+      - UpdateForkchoiceState
+      next_state: checkpoint_sync.syncing_forward_to_head
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/initializing_forkchoice.go
+        function: InitializeForkChoice
+        lines:
+        - 0
+  - id: checkpoint_sync.syncing_forward_to_head
+    label: Syncing Forward to Head
+    category: Sync
+    transitions:
+    - guard: IsSyncTargetReached
+      actions:
+      - SyncToHeadFromCheckpoint
+      - FinalizeSyncProgress
+      next_state: checkpoint_sync.backfilling_historical_blocks
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/syncing_forward_to_head.go
+        function: SyncForwardToHead
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - HandleRangeSyncTimeout
+      - RetryRangeSyncRequest
+      next_state: checkpoint_sync.handling_failure
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/syncing_forward_to_head.go
+        function: SyncForwardToHead
+        lines:
+        - 0
+  - id: checkpoint_sync.backfilling_historical_blocks
+    label: Backfilling Historical Blocks
+    category: Sync
+    transitions:
+    - guard: IsBackfillCompleted
+      actions:
+      - MarkCheckpointSyncComplete
+      next_state: checkpoint_sync.completing_sync
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/backfilling_historical_blocks.go
+        function: BackfillHistoricalBlocks
+        lines:
+        - 0
+    - guard: IsBackfillRetryLimitExceeded
+      actions:
+      - LogErrorMessage
+      - SetCheckpointSyncFailureReason
+      next_state: checkpoint_sync.handling_failure
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/backfilling_historical_blocks.go
+        function: BackfillHistoricalBlocks
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - BackfillHistoricalBlocks
+      next_state: checkpoint_sync.backfilling_historical_blocks
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/backfilling_historical_blocks.go
+        function: BackfillHistoricalBlocks
+        lines:
+        - 0
+  - id: checkpoint_sync.handling_failure
+    label: Handling Checkpoint Sync Failure
+    category: Error Handling
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - ClearCheckpointSyncState
+      - LogCheckpointSyncFailure
+      next_state: checkpoint_sync.finalizing
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/handling_failure.go
+        function: HandleCheckpointSyncFailure
+        lines:
+        - 0
+  - id: checkpoint_sync.completing_sync
+    label: Completing Checkpoint Sync
+    category: Completion
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - MarkCheckpointSyncComplete
+      - TransitionToRegularSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/completing_sync.go
+        function: CompleteCheckpointSync
+        lines:
+        - 0
+  - id: checkpoint_sync.finalizing
+    label: Finalizing Checkpoint Sync
+    category: Termination
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: checkpoint_sync.finalizing
+      evidence:
+        file: prysm/beacon/workflow/checkpoint_sync/finalizing.go
+        function: FinalizeCheckpointSync
+        lines:
+        - 0
+- id: attestation_generate
+  name: attestation_generate
+  description: 'Validator attestation duty: fetch committee assignment, wait until
+    1/3 into slot (4s), get attestation data (source/target/head), build Attestation
+    with committee bit, sign with BLS key (slashing protection), publish to attestation
+    subnet.'
+  mode: active
+  initial_state: attestation_generate.initializing
+  states:
+  - id: attestation_generate.initializing
+    label: Initializing Attestation Duty
+    category: Setup
+    transitions:
+    - guard: IsNodeShuttingDown
+      actions:
+      - LogErrorMessage
+      next_state: attestation_generate.finalizing
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/initializing.go
+        function: InitializeAttestationDuty
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - UpdateValidatorAttestationDutyStatus
+      next_state: attestation_generate.fetching_duties
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/initializing.go
+        function: InitializeAttestationDuty
+        lines:
+        - 0
+  - id: attestation_generate.fetching_duties
+    label: Fetching Attester Duties
+    category: Duty Management
+    transitions:
+    - guard: HasAttesterDuties
+      actions:
+      - FetchAttesterDuties
+      next_state: attestation_generate.waiting_for_production_time
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/fetching_duties.go
+        function: FetchAttesterDuties
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      - RecordSkippedAttestationDuty
+      next_state: attestation_generate.fetching_duties
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/fetching_duties.go
+        function: FetchAttesterDuties
+        lines:
+        - 0
+  - id: attestation_generate.waiting_for_production_time
+    label: Waiting for Attestation Production Time
+    category: Timing
+    transitions:
+    - guard: IsReadyForAttestationProduction
+      actions: []
+      next_state: attestation_generate.constructing_attestation_data
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/waiting_for_production_time.go
+        function: WaitForProductionTime
+        lines:
+        - 0
+    - guard: IsAttestationProductionTimeExpired
+      actions:
+      - LogAttestationProduction
+      - RecordSkippedAttestationDuty
+      next_state: attestation_generate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/waiting_for_production_time.go
+        function: WaitForProductionTime
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - WaitForAttestationProductionTime
+      next_state: attestation_generate.waiting_for_production_time
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/waiting_for_production_time.go
+        function: WaitForProductionTime
+        lines:
+        - 0
+  - id: attestation_generate.constructing_attestation_data
+    label: Constructing Attestation Data
+    category: Data Preparation
+    transitions:
+    - guard: IsAttestationConstructionSuccessful
+      actions:
+      - FetchAttestationData
+      - ProduceAttestation
+      - GetAttestationHeadBlock
+      next_state: attestation_generate.checking_slashing_protection
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/constructing_attestation_data.go
+        function: ConstructAttestationData
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      - RecordSkippedAttestationDuty
+      next_state: attestation_generate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/constructing_attestation_data.go
+        function: ConstructAttestationData
+        lines:
+        - 0
+  - id: attestation_generate.checking_slashing_protection
+    label: Checking Attestation Slashing Protection
+    category: Slashing
+    transitions:
+    - guard: IsAttestationSlashingSafe
+      actions: []
+      next_state: attestation_generate.signing_attestation
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/checking_slashing_protection.go
+        function: CheckSlashingProtection
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      - RecordSkippedAttestationDuty
+      next_state: attestation_generate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/checking_slashing_protection.go
+        function: CheckSlashingProtection
+        lines:
+        - 0
+  - id: attestation_generate.signing_attestation
+    label: Signing Attestation
+    category: Cryptography
+    transitions:
+    - guard: IsValidatorKeyAvailable
+      actions:
+      - CheckAndInsertAttestationSlashingProtection
+      - SignAttestation
+      - SignAttestationWithWallet
+      next_state: attestation_generate.publishing_attestation
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/signing_attestation.go
+        function: SignAttestation
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - HandleAttestationSigningError
+      - LogErrorMessage
+      next_state: attestation_generate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/signing_attestation.go
+        function: SignAttestation
+        lines:
+        - 0
+  - id: attestation_generate.publishing_attestation
+    label: Publishing Attestation
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishAttestation
+      - LogAttestationProduction
+      - RecordAttestation
+      next_state: attestation_generate.completing_duty
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/publishing_attestation.go
+        function: PublishAttestation
+        lines:
+        - 0
+  - id: attestation_generate.handling_error
+    label: Handling Attestation Error
+    category: Error Handling
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      - RecordSkippedAttestationDuty
+      next_state: attestation_generate.completing_duty
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/handling_error.go
+        function: HandleAttestationError
+        lines:
+        - 0
+  - id: attestation_generate.completing_duty
+    label: Completing Attestation Duty
+    category: Completion
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - UpdateValidatorAttestationDutyStatus
+      next_state: attestation_generate.fetching_duties
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/completing_duty.go
+        function: CompleteAttestationDuty
+        lines:
+        - 0
+  - id: attestation_generate.finalizing
+    label: Finalizing Attestation Generation
+    category: Termination
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: attestation_generate.finalizing
+      evidence:
+        file: prysm/beacon/workflow/attestation_generate/finalizing.go
+        function: FinalizeAttestationGeneration
+        lines:
+        - 0
+- id: block_generate
+  name: block_generate
+  description: 'Validator block proposal: fetch proposer duties, call engine_forkchoiceUpdated
+    (payloadAttributes) to start EL payload building, call engine_getPayload to retrieve
+    payload, assemble full beacon block (attestations, deposits, slashings, sync aggregate,
+    execution payload, blob KZG commitments), sign with proposer key (slashing protection),
+    broadcast via gossip.'
+  mode: active
+  initial_state: block_generate.initializing
+  states:
+  - id: block_generate.initializing
+    label: Initializing Block Proposal Duty
+    category: Setup
+    transitions:
+    - guard: IsNodeShuttingDown
+      actions:
+      - LogErrorMessage
+      next_state: block_generate.finalizing
+      evidence:
+        file: prysm/beacon/workflow/block_generate/initializing.go
+        function: InitializeBlockProposalDuty
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - FetchProposerDuties
+      next_state: block_generate.fetching_duties
+      evidence:
+        file: prysm/beacon/workflow/block_generate/initializing.go
+        function: InitializeBlockProposalDuty
+        lines:
+        - 0
+  - id: block_generate.fetching_duties
+    label: Fetching Proposer Duties
+    category: Duty Management
+    transitions:
+    - guard: HasProposerDuties
+      actions:
+      - FetchProposerDuties
+      next_state: block_generate.waiting_for_production_time
+      evidence:
+        file: prysm/beacon/workflow/block_generate/fetching_duties.go
+        function: FetchProposerDuties
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      - FetchProposerDuties
+      next_state: block_generate.fetching_duties
+      evidence:
+        file: prysm/beacon/workflow/block_generate/fetching_duties.go
+        function: FetchProposerDuties
+        lines:
+        - 0
+  - id: block_generate.waiting_for_production_time
+    label: Waiting for Block Production Time
+    category: Timing
+    transitions:
+    - guard: IsBlockProductionTime
+      actions: []
+      next_state: block_generate.requesting_payload_attributes
+      evidence:
+        file: prysm/beacon/workflow/block_generate/waiting_for_production_time.go
+        function: WaitForBlockProductionTime
+        lines:
+        - 0
+    - guard: IsBlockProductionTimeExpired
+      actions:
+      - LogBlockProposalAttempt
+      - NotifyBlockProposalFailure
+      next_state: block_generate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/block_generate/waiting_for_production_time.go
+        function: WaitForBlockProductionTime
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - WaitForBlockProductionTime
+      next_state: block_generate.waiting_for_production_time
+      evidence:
+        file: prysm/beacon/workflow/block_generate/waiting_for_production_time.go
+        function: WaitForBlockProductionTime
+        lines:
+        - 0
+  - id: block_generate.requesting_payload_attributes
+    label: Requesting EL Payload Attributes
+    category: Execution Layer
+    transitions:
+    - guard: IsExecutionPayloadRequired
+      actions:
+      - PreparePayloadAttributes
+      - NotifyExecutionClientOfForkChoiceUpdate
+      next_state: block_generate.building_execution_payload
+      evidence:
+        file: prysm/beacon/workflow/block_generate/requesting_payload_attributes.go
+        function: RequestPayloadAttributes
+        lines:
+        - 0
+    - guard: IsExecutionClientOffline
+      actions:
+      - HandleExecutionClientError
+      - LogErrorMessage
+      next_state: block_generate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/block_generate/requesting_payload_attributes.go
+        function: RequestPayloadAttributes
+        lines:
+        - 0
+  - id: block_generate.building_execution_payload
+    label: Building Execution Payload
+    category: Execution Layer
+    transitions:
+    - guard: ExecutionPayloadReady
+      actions:
+      - GetExecutionPayload
+      - RetrieveFullPayloadFromBuilder
+      next_state: block_generate.assembling_beacon_block
+      evidence:
+        file: prysm/beacon/workflow/block_generate/building_execution_payload.go
+        function: BuildExecutionPayload
+        lines:
+        - 0
+    - guard: IsELPayloadBuildingInProgress
+      actions:
+      - HandleExecutionPayloadTimeout
+      - HandlePayloadBuildingError
+      next_state: block_generate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/block_generate/building_execution_payload.go
+        function: BuildExecutionPayload
+        lines:
+        - 0
+    - guard: IsExecutionPayloadEmpty
+      actions:
+      - LogErrorMessage
+      - NotifyBlockProposalFailure
+      next_state: block_generate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/block_generate/getting_execution_payload.go
+        function: GetExecutionPayload
+        lines:
+        - 0
+  - id: block_generate.assembling_beacon_block
+    label: Assembling Beacon Block
+    category: Block Construction
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - AssembleBeaconBlock
+      - SetGraffitiInBlock
+      - FetchDepositsForBlock
+      - FetchBlobSidecarsForBlock
+      next_state: block_generate.checking_slashing_protection
+      evidence:
+        file: prysm/beacon/workflow/block_generate/assembling_beacon_block.go
+        function: AssembleBeaconBlock
+        lines:
+        - 0
+  - id: block_generate.checking_slashing_protection
+    label: Checking Block Slashing Protection
+    category: Slashing
+    transitions:
+    - guard: IsBlockSlashingSafe
+      actions: []
+      next_state: block_generate.signing_block
+      evidence:
+        file: prysm/beacon/workflow/block_generate/checking_slashing_protection.go
+        function: CheckBlockSlashingProtection
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      - NotifyBlockProposalFailure
+      next_state: block_generate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/block_generate/checking_slashing_protection.go
+        function: CheckBlockSlashingProtection
+        lines:
+        - 0
+  - id: block_generate.signing_block
+    label: Signing Block
+    category: Cryptography
+    transitions:
+    - guard: IsValidatorKeyPresentForProposer
+      actions:
+      - CheckAndInsertBlockSlashingProtection
+      - SignBeaconBlock
+      - StoreProposedBlockInDatabase
+      next_state: block_generate.publishing_block
+      evidence:
+        file: prysm/beacon/workflow/block_generate/signing_block.go
+        function: SignBlock
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - HandleBlockSigningError
+      - LogErrorMessage
+      next_state: block_generate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/block_generate/signing_block.go
+        function: SignBlock
+        lines:
+        - 0
+  - id: block_generate.publishing_block
+    label: Publishing Block
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishBlock
+      - LogBlockProposalAttempt
+      - RecordProducedBlock
+      next_state: block_generate.completing_duty
+      evidence:
+        file: prysm/beacon/workflow/block_generate/publishing_block.go
+        function: PublishBlock
+        lines:
+        - 0
+  - id: block_generate.handling_error
+    label: Handling Block Proposal Error
+    category: Error Handling
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      - NotifyBlockProposalFailure
+      next_state: block_generate.completing_duty
+      evidence:
+        file: prysm/beacon/workflow/block_generate/handling_error.go
+        function: HandleBlockProposalError
+        lines:
+        - 0
+  - id: block_generate.completing_duty
+    label: Completing Block Proposal Duty
+    category: Completion
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - UpdateProposerDutyStatus
+      next_state: block_generate.fetching_duties
+      evidence:
+        file: prysm/beacon/workflow/block_generate/completing_duty.go
+        function: CompleteBlockProposalDuty
+        lines:
+        - 0
+  - id: block_generate.finalizing
+    label: Finalizing Block Generation
+    category: Termination
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: block_generate.finalizing
+      evidence:
+        file: prysm/beacon/workflow/block_generate/finalizing.go
+        function: FinalizeBlockGeneration
+        lines:
+        - 0
+- id: aggregate
+  name: aggregate
+  description: 'Aggregator role: check VRF-based aggregator selection on slot signature,
+    subscribe to committee attestation subnet, wait until 2/3 into slot (8s), collect
+    individual attestations, compute AggregateAndProof (bitwise-OR bits + BLS signature
+    combination), sign, publish to global beacon_aggregate_and_proof gossip topic.'
+  mode: active
+  initial_state: aggregate.initializing
+  states:
+  - id: aggregate.initializing
+    label: Initializing Aggregator Duty
+    category: Setup
+    transitions:
+    - guard: IsNodeShuttingDown
+      actions:
+      - LogErrorMessage
+      next_state: aggregate.finalizing
+      evidence:
+        file: prysm/beacon/workflow/aggregate/initializing.go
+        function: InitializeAggregatorDuty
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - TrackAggregatorDutyCompletion
+      next_state: aggregate.checking_aggregator_role
+      evidence:
+        file: prysm/beacon/workflow/aggregate/initializing.go
+        function: InitializeAggregatorDuty
+        lines:
+        - 0
+  - id: aggregate.checking_aggregator_role
+    label: Checking Aggregator Role
+    category: Duty Management
+    transitions:
+    - guard: IsAggregatorForSlot
+      actions:
+      - GenerateAggregatorSelectionProof
+      - VerifyAggregatorSelectionProof
+      next_state: aggregate.subscribing_to_subnet
+      evidence:
+        file: prysm/beacon/workflow/aggregate/checking_aggregator_role.go
+        function: CheckAggregatorRole
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - HandleNoAggregatorDuty
+      next_state: aggregate.completing_duty
+      evidence:
+        file: prysm/beacon/workflow/aggregate/checking_aggregator_role.go
+        function: CheckAggregatorRole
+        lines:
+        - 0
+  - id: aggregate.subscribing_to_subnet
+    label: Subscribing to Attestation Subnet
+    category: Network I/O
+    transitions:
+    - guard: IsAggregatorSubnetActive
+      actions:
+      - JoinAttestationSubnet
+      - DetermineAttestationSubnet
+      next_state: aggregate.waiting_for_aggregation_time
+      evidence:
+        file: prysm/beacon/workflow/aggregate/subscribing_to_subnet.go
+        function: SubscribeToSubnet
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      next_state: aggregate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/aggregate/subscribing_to_subnet.go
+        function: SubscribeToSubnet
+        lines:
+        - 0
+  - id: aggregate.waiting_for_aggregation_time
+    label: Waiting for Aggregation Time
+    category: Timing
+    transitions:
+    - guard: IsReadyForAggregation
+      actions: []
+      next_state: aggregate.collecting_attestations
+      evidence:
+        file: prysm/beacon/workflow/aggregate/waiting_for_aggregation_time.go
+        function: WaitForAggregationTime
+        lines:
+        - 0
+    - guard: IsAggregationTimeExpired
+      actions:
+      - LogErrorMessage
+      - ResetAggregationStateForSlot
+      next_state: aggregate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/aggregate/waiting_for_aggregation_time.go
+        function: WaitForAggregationTime
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - WaitForAggregationTime
+      next_state: aggregate.waiting_for_aggregation_time
+      evidence:
+        file: prysm/beacon/workflow/aggregate/waiting_for_aggregation_time.go
+        function: WaitForAggregationTime
+        lines:
+        - 0
+  - id: aggregate.collecting_attestations
+    label: Collecting Attestations for Aggregation
+    category: Attestation Management
+    transitions:
+    - guard: HasSufficientAttestationsForAggregation
+      actions:
+      - CollectAttestationsForAggregation
+      - GetAttestationsFromPoolForAggregation
+      next_state: aggregate.performing_aggregation
+      evidence:
+        file: prysm/beacon/workflow/aggregate/collecting_attestations.go
+        function: CollectAttestationsForAggregation
+        lines:
+        - 0
+    - guard: IsAttestationPoolEmpty
+      actions:
+      - PruneAttestationPool
+      - LogErrorMessage
+      next_state: aggregate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/aggregate/collecting_attestations.go
+        function: CollectAttestationsForAggregation
+        lines:
+        - 0
+  - id: aggregate.performing_aggregation
+    label: Performing Aggregation
+    category: Cryptography
+    transitions:
+    - guard: IsAggregateAttestationValid
+      actions:
+      - CombineAttestationsIntoAggregate
+      - AggregateAttestations
+      next_state: aggregate.combining_signatures
+      evidence:
+        file: prysm/beacon/workflow/aggregate/performing_aggregation.go
+        function: PerformAggregation
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      - ResetAggregationStateForSlot
+      next_state: aggregate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/aggregate/performing_aggregation.go
+        function: PerformAggregation
+        lines:
+        - 0
+  - id: aggregate.combining_signatures
+    label: Combining Signatures and Signing Aggregate
+    category: Cryptography
+    transitions:
+    - guard: IsValidatorKeyAvailable
+      actions:
+      - CombineAttestationsIntoAggregate
+      - AggregateAttestations
+      - SignAggregateAndProof
+      next_state: aggregate.publishing_aggregate
+      evidence:
+        file: prysm/beacon/workflow/aggregate/combining_signatures.go
+        function: CombineAndSign
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      next_state: aggregate.handling_error
+      evidence:
+        file: prysm/beacon/workflow/aggregate/combining_signatures.go
+        function: CombineAndSign
+        lines:
+        - 0
+  - id: aggregate.publishing_aggregate
+    label: Publishing AggregateAndProof
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishAggregateAndProof
+      - RecordAggregatedAttestation
+      - TrackAggregatorDutyCompletion
+      next_state: aggregate.completing_duty
+      evidence:
+        file: prysm/beacon/workflow/aggregate/publishing_aggregate.go
+        function: PublishAggregateAndProof
+        lines:
+        - 0
+  - id: aggregate.handling_error
+    label: Handling Aggregation Error
+    category: Error Handling
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      - ResetAggregationStateForSlot
+      next_state: aggregate.completing_duty
+      evidence:
+        file: prysm/beacon/workflow/aggregate/handling_error.go
+        function: HandleAggregationError
+        lines:
+        - 0
+  - id: aggregate.completing_duty
+    label: Completing Aggregator Duty
+    category: Completion
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - LeaveAttestationSubnet
+      - ResetAggregationStateForSlot
+      next_state: aggregate.checking_aggregator_role
+      evidence:
+        file: prysm/beacon/workflow/aggregate/completing_duty.go
+        function: CompleteAggregatorDuty
+        lines:
+        - 0
+  - id: aggregate.finalizing
+    label: Finalizing Aggregation
+    category: Termination
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: aggregate.finalizing
+      evidence:
+        file: prysm/beacon/workflow/aggregate/finalizing.go
+        function: FinalizeAggregation
+        lines:
+        - 0
+- id: execute_layer_relation
+  name: execute_layer_relation
+  description: 'CL↔EL via Engine API: (a) engine_newPayload sends execution payload
+    for validation → VALID/INVALID/SYNCING; (b) engine_forkchoiceUpdated notifies
+    EL of head/safe/finalized (optionally triggers payload building); (c) optimistic
+    sync when EL is syncing — import blocks without full EL validation; (d) on INVALID,
+    invalidate block + descendants and rollback fork-choice head.'
+  mode: active
+  initial_state: exec_layer.initializing
+  states:
+  - id: exec_layer.initializing
+    label: Initializing EL Connection
+    category: Setup
+    transitions:
+    - guard: IsExecutionClientConnected
+      actions:
+      - EstablishExecutionClientConnection
+      - AuthenticateElClient
+      - NegotiateEngineApiVersion
+      - UpdateElClientHealthStatus
+      next_state: exec_layer.monitoring_health
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/initializing.go
+        function: InitializeELConnection
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - ReconnectExecutionClient
+      - IncrementELErrorMetrics
+      next_state: exec_layer.handling_el_error
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/initializing.go
+        function: InitializeELConnection
+        lines:
+        - 0
+  - id: exec_layer.monitoring_health
+    label: Monitoring EL Health
+    category: Health Check
+    transitions:
+    - guard: IsNodeShuttingDown
+      actions:
+      - LogErrorMessage
+      next_state: exec_layer.finalizing
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/monitoring_health.go
+        function: MonitorELHealth
+        lines:
+        - 0
+    - guard: IsExecutionClientHealthy
+      actions:
+      - UpdateElClientHealthStatus
+      next_state: exec_layer.monitoring_health
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/monitoring_health.go
+        function: MonitorELHealth
+        lines:
+        - 0
+    - guard: IsExecutionClientOffline
+      actions:
+      - SetExecutionClientOffline
+      - ReconnectExecutionClient
+      next_state: exec_layer.handling_el_error
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/monitoring_health.go
+        function: MonitorELHealth
+        lines:
+        - 0
+    - guard: IsExecutionClientSyncing
+      actions:
+      - HandleELSyncingStatus
+      - EnterOptimisticSyncMode
+      next_state: exec_layer.handling_optimistic_sync
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/monitoring_health.go
+        function: MonitorELHealth
+        lines:
+        - 0
+  - id: exec_layer.receiving_new_payload_request
+    label: Receiving New Payload Request
+    category: Engine API
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - SendNewPayloadToEL
+      - CallEngineNewPayloadV3
+      next_state: exec_layer.handling_payload_status
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/receiving_new_payload_request.go
+        function: ReceiveNewPayloadRequest
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - IncrementELErrorMetrics
+      - LogErrorMessage
+      next_state: exec_layer.handling_el_error
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/receiving_new_payload_request.go
+        function: ReceiveNewPayloadRequest
+        lines:
+        - 0
+  - id: exec_layer.handling_payload_status
+    label: Handling Payload Status
+    category: Engine API
+    transitions:
+    - guard: IsPayloadStatusValid
+      actions:
+      - ProcessELNewPayloadResponse
+      - UpdateExecutionPayloadStatus
+      next_state: exec_layer.monitoring_health
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/handling_payload_status.go
+        function: HandlePayloadStatus
+        lines:
+        - 0
+    - guard: IsPayloadStatusInvalid
+      actions:
+      - HandleInvalidPayloadStatus
+      - InvalidateBlockAndDescendants
+      - RollbackForkChoice
+      next_state: exec_layer.invalidating_blocks
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/handling_payload_status.go
+        function: HandlePayloadStatus
+        lines:
+        - 0
+    - guard: IsPayloadStatusSyncing
+      actions:
+      - HandleELSyncingStatus
+      - EnterOptimisticSyncMode
+      - TrackOptimisticSyncProgress
+      next_state: exec_layer.handling_optimistic_sync
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/handling_payload_status.go
+        function: HandlePayloadStatus
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - LogErrorMessage
+      - IncrementELErrorMetrics
+      next_state: exec_layer.handling_el_error
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/handling_payload_status.go
+        function: HandlePayloadStatus
+        lines:
+        - 0
+  - id: exec_layer.receiving_forkchoice_update_request
+    label: Receiving ForkchoiceUpdated Request
+    category: Engine API
+    transitions:
+    - guard: IsForkchoiceUpdateNeeded
+      actions:
+      - NotifyExecutionClientOfForkChoiceUpdate
+      - CallEngineForkchoiceUpdatedV3
+      - UpdateExecutionClientStatus
+      next_state: exec_layer.monitoring_health
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/receiving_forkchoice_update_request.go
+        function: ReceiveForkchoiceUpdateRequest
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - IncrementELErrorMetrics
+      - LogErrorMessage
+      next_state: exec_layer.handling_el_error
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/receiving_forkchoice_update_request.go
+        function: ReceiveForkchoiceUpdateRequest
+        lines:
+        - 0
+  - id: exec_layer.requesting_payload
+    label: Requesting Execution Payload
+    category: Engine API
+    transitions:
+    - guard: IsGetPayloadResponseValid
+      actions:
+      - GetExecutionPayload
+      - CallEngineGetPayloadV3
+      next_state: exec_layer.monitoring_health
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/requesting_payload.go
+        function: RequestExecutionPayload
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - IncrementELErrorMetrics
+      - LogErrorMessage
+      next_state: exec_layer.handling_el_error
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/requesting_payload.go
+        function: RequestExecutionPayload
+        lines:
+        - 0
+  - id: exec_layer.handling_optimistic_sync
+    label: Handling Optimistic Sync
+    category: Sync
+    transitions:
+    - guard: IsExecutionClientSynced
+      actions:
+      - ExitOptimisticSyncMode
+      - UpdateElClientHealthStatus
+      - TrackOptimisticSyncProgress
+      next_state: exec_layer.monitoring_health
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/handling_optimistic_sync.go
+        function: HandleOptimisticSync
+        lines:
+        - 0
+    - guard: IsBlockOptimistic
+      actions:
+      - SetBlockOptimistic
+      - TrackOptimisticSyncProgress
+      next_state: exec_layer.handling_optimistic_sync
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/handling_optimistic_sync.go
+        function: HandleOptimisticSync
+        lines:
+        - 0
+    - guard: IsOptimisticSyncRetryLimitExceeded
+      actions:
+      - ExitOptimisticSyncMode
+      - InvalidateBlockAndDescendants
+      next_state: exec_layer.invalidating_blocks
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/handling_optimistic_sync.go
+        function: HandleOptimisticSync
+        lines:
+        - 0
+  - id: exec_layer.invalidating_blocks
+    label: Invalidating Blocks due to EL Error
+    category: Error Handling
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - InvalidateBlock
+      - RevertToBlock
+      - ClearOptimisticBlocks
+      next_state: exec_layer.monitoring_health
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/invalidating_blocks.go
+        function: InvalidateBlocks
+        lines:
+        - 0
+  - id: exec_layer.handling_el_error
+    label: Handling EL Client Error
+    category: Error Handling
+    transitions:
+    - guard: IsExecutionClientConfigured
+      actions:
+      - ReconnectExecutionClient
+      - IncrementELErrorMetrics
+      - HandleExecutionClientError
+      - LogExecutionClientEvent
+      next_state: exec_layer.initializing
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/handling_el_error.go
+        function: HandleELClientError
+        lines:
+        - 0
+    - guard: 'TRUE'
+      actions:
+      - DisconnectExecutionClient
+      - LogErrorMessage
+      next_state: exec_layer.finalizing
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/handling_el_error.go
+        function: HandleELClientError
+        lines:
+        - 0
+  - id: exec_layer.finalizing
+    label: Finalizing EL Relation
+    category: Termination
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: exec_layer.finalizing
+      evidence:
+        file: prysm/beacon/workflow/exec_layer/finalizing.go
+        function: FinalizeELRelation
+        lines:
+        - 0
+_iteration: 5

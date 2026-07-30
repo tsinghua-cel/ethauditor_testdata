@@ -1,0 +1,510 @@
+version: 18
+client: teku
+generated_at: '2024-07-30T12:00:00Z'
+guards:
+- name: IsGossipAggregateAndProofValid
+  category: validation
+  description: Checks if a gossip aggregate and proof message is valid.
+  evidence_file: sync/src/main/java/tech/pegasys/teku/sync/gossip/aggregate/GossipAggregateManager.java
+  evidence_function: onGossipAggregate
+  evidence_lines:
+  - 70
+  - 76
+- name: IsAggregateAlreadySeen
+  category: validation
+  description: Determines if an aggregate and proof has already been processed or
+    is known by the node.
+  evidence_file: sync/src/main/java/tech/pegasys/teku/sync/gossip/aggregate/GossipAggregateManager.java
+  evidence_function: onGossipAggregate
+  evidence_lines:
+  - 78
+  - 81
+actions:
+- name: RecordAttestationPropagationMetrics
+  category: attestation
+  description: Records metrics related to the propagation of attestations.
+  evidence_file: sync/src/main/java/tech/pegasys/teku/sync/gossip/attestation/GossipAttestationManager.java
+  evidence_function: onGossipAttestation
+  evidence_lines:
+  - 72
+  - 75
+- name: RecordAggregatePropagationMetrics
+  category: attestation
+  description: Records metrics related to the propagation of aggregate and proofs.
+  evidence_file: sync/src/main/java/tech/pegasys/teku/sync/gossip/aggregate/GossipAggregateManager.java
+  evidence_function: onGossipAggregate
+  evidence_lines:
+  - 78
+  - 81
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: initial_sync
+  initial_state: initial_sync.initializing
+  states:
+  - id: initial_sync.initializing
+    label: Initializing Sync Services
+    category: Setup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - TransitionToInitialSyncing
+      - StartRangeSync
+      - StartBlockFetcher
+      - StartBatchProcessor
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: startInitialSync
+        lines:
+        - 154
+        - 175
+  - id: initial_sync.selecting_sync_target
+    label: Selecting Sync Target and Peer
+    category: Peer Management
+    transitions:
+    - guard: IsSyncTargetKnown
+      actions:
+      - SetSyncTarget
+      next_state: initial_sync.requesting_blocks
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/SyncManager.java
+        function: selectSyncTarget
+        lines:
+        - 100
+        - 115
+    - guard: HasNoAvailableSyncPeer
+      actions:
+      - ReportNoAvailableSyncPeer
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/SyncManager.java
+        function: selectSyncTarget
+        lines:
+        - 100
+        - 115
+  - id: initial_sync.requesting_blocks
+    label: Requesting Blocks from Peer
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - TrackActiveRangeSyncRequest
+      - SendBlocksByRangeRequest
+      next_state: initial_sync.awaiting_response
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/SyncManager.java
+        function: requestBlocks
+        lines:
+        - 122
+        - 136
+  - id: initial_sync.awaiting_response
+    label: Waiting for Peer Response
+    category: Network I/O
+    transitions:
+    - guard: IsPeerRespondingToRangeRequest
+      actions:
+      - UntrackActiveRangeSyncRequest
+      - UnmarkPeerBusyForRangeSync
+      - ProcessRangeSyncResponse
+      next_state: initial_sync.processing_blocks
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/PeerSyncAgent.java
+        function: onBlocksReceived
+        lines:
+        - 126
+        - 155
+    - guard: IsRangeSyncPeerTimedOut
+      actions:
+      - UntrackActiveRangeSyncRequest
+      - UnmarkPeerBusyForRangeSync
+      - HandleRangeSyncTimeout
+      - PenalizePeer
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/PeerSyncAgent.java
+        function: checkTimeouts
+        lines:
+        - 216
+        - 224
+  - id: initial_sync.processing_blocks
+    label: Processing Received Block Batch
+    category: Block Processing
+    transitions:
+    - guard: BlocksInBatchValid
+      actions:
+      - ProcessReceivedBlocks
+      - ApplyBlocksToForkChoice
+      next_state: initial_sync.checking_progress
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/forward/singlepeer/BatchProcessor.java
+        function: processBatch
+        lines:
+        - 104
+        - 118
+    - guard: NOT BlocksInBatchValid
+      actions:
+      - PenalizePeerForInvalidResponse
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/forward/singlepeer/BatchProcessor.java
+        function: processBatch
+        lines:
+        - 120
+        - 125
+  - id: initial_sync.checking_progress
+    label: Checking Sync Progress
+    category: Sync Management
+    transitions:
+    - guard: IsSyncTargetReached
+      actions:
+      - StopBlockFetcher
+      - StopBatchProcessor
+      - TransitionToRegularSync
+      next_state: initial_sync.backfilling_check
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: checkSyncStatus
+        lines:
+        - 215
+        - 220
+    - guard: NOT IsSyncTargetReached
+      actions:
+      - UpdateSyncProgress
+      next_state: initial_sync.requesting_blocks
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: checkSyncStatus
+        lines:
+        - 222
+        - 224
+  - id: initial_sync.backfilling_check
+    label: Checking Backfill Requirement
+    category: Sync Management
+    transitions:
+    - guard: ShouldBackfillHistoricalBlocks
+      actions:
+      - StartBackfillSync
+      next_state: initial_sync.backfilling_blocks
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: transitionToRegularSync
+        lines:
+        - 230
+        - 234
+    - guard: NOT ShouldBackfillHistoricalBlocks
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: transitionToRegularSync
+        lines:
+        - 235
+        - 236
+  - id: initial_sync.backfilling_blocks
+    label: Backfilling Historical Blocks
+    category: Sync Management
+    transitions:
+    - guard: IsBackfillComplete
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: onBackfillSyncCompleted
+        lines:
+        - 242
+        - 243
+    - guard: 'TRUE'
+      actions:
+      - BackfillHistoricalBlocks
+      next_state: initial_sync.backfilling_blocks
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/backfill/BackfillSync.java
+        function: doSync
+        lines:
+        - 79
+        - 110
+- id: regular_sync
+  name: Regular Sync
+  description: Maintains chain head via GossipSub. Subscribes to beacon_block, beacon_attestation,
+    beacon_aggregate_and_proof, etc. Validates received blocks (slot, proposer, BLS,
+    state transition), imports them, updates fork-choice. Handles missing parents
+    via BeaconBlocksByRoot. Falls back to range sync if too far behind.
+  mode: regular_sync
+  initial_state: regular_sync.listening_gossip
+  states:
+  - id: regular_sync.listening_gossip
+    label: Listening for Gossip Messages
+    category: Network I/O
+    transitions:
+    - guard: IsGossipMessageDecodable
+      actions:
+      - DecodeGossipMessage
+      next_state: regular_sync.validating_gossip_message
+      evidence:
+        file: networking/eth2/src/main/java/tech/pegasys/teku/networking/eth2/gossip/GossipMessageHandler.java
+        function: handleMessage
+        lines:
+        - 64
+        - 90
+    - guard: NOT IsGossipMessageDecodable
+      actions:
+      - PenalizeGossipPeer
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: networking/eth2/src/main/java/tech/pegasys/teku/networking/eth2/gossip/GossipMessageHandler.java
+        function: handleMessage
+        lines:
+        - 73
+        - 77
+  - id: regular_sync.validating_gossip_message
+    label: Validating Gossip Message
+    category: Validation
+    transitions:
+    - guard: IsGossipBlockValid
+      actions:
+      - ValidateGossipBlock
+      next_state: regular_sync.processing_gossip_block
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/gossip/block/GossipBlockManager.java
+        function: onGossipBlock
+        lines:
+        - 74
+        - 80
+    - guard: IsGossipAttestationValid
+      actions:
+      - ValidateGossipAttestation
+      next_state: regular_sync.processing_gossip_attestation
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/gossip/attestation/GossipAttestationManager.java
+        function: onGossipAttestation
+        lines:
+        - 64
+        - 70
+    - guard: IsGossipAggregateAndProofValid
+      actions:
+      - ValidateGossipAggregateAndProof
+      next_state: regular_sync.processing_gossip_aggregate
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/gossip/aggregate/GossipAggregateManager.java
+        function: onGossipAggregate
+        lines:
+        - 70
+        - 76
+    - guard: IsGossipMessageValid
+      actions:
+      - ValidateGossipMessage
+      next_state: regular_sync.dispatching_other_gossip_messages
+      evidence:
+        file: networking/eth2/src/main/java/tech/pegasys/teku/networking/eth2/gossip/GossipMessageHandler.java
+        function: handleMessage
+        lines:
+        - 80
+        - 90
+    - guard: 'TRUE'
+      actions:
+      - PenalizeGossipPeer
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: networking/eth2/src/main/java/tech/pegasys/teku/networking/eth2/gossip/GossipMessageHandler.java
+        function: handleMessage
+        lines:
+        - 80
+        - 90
+  - id: regular_sync.dispatching_other_gossip_messages
+    label: Dispatching Other Gossip Messages
+    category: Message Processing
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - ProcessGossipVoluntaryExit
+      - ProcessGossipProposerSlashing
+      - ProcessGossipAttesterSlashing
+      - ProcessGossipSyncCommitteeMessage
+      - ProcessGossipSignedContributionAndProof
+      - ProcessGossipLightClientFinalityUpdate
+      - ProcessGossipLightClientOptimisticUpdate
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: networking/eth2/src/main/java/tech/pegasys/teku/networking/eth2/gossip/GossipMessageHandler.java
+        function: handleMessage
+        lines:
+        - 80
+        - 90
+  - id: regular_sync.processing_gossip_block
+    label: Processing Gossip Block
+    category: Block Processing
+    transitions:
+    - guard: IsBlockAlreadySeen
+      actions:
+      - RecordBlockPropagationMetrics
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/gossip/block/GossipBlockManager.java
+        function: onGossipBlock
+        lines:
+        - 82
+        - 85
+    - guard: BlockParentMissing
+      actions:
+      - RequestBlockByRoot
+      next_state: regular_sync.handling_missing_parent
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/gossip/block/GossipBlockManager.java
+        function: onGossipBlock
+        lines:
+        - 95
+        - 100
+    - guard: 'TRUE'
+      actions:
+      - ImportGossipBlock
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/gossip/block/GossipBlockManager.java
+        function: onGossipBlock
+        lines:
+        - 87
+        - 93
+  - id: regular_sync.handling_missing_parent
+    label: Handling Missing Parent Block
+    category: Block Fetching
+    transitions:
+    - guard: IsRangeSyncRequestPending
+      actions:
+      - TrackActiveRangeSyncRequest
+      next_state: regular_sync.handling_missing_parent
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/block/BlockFetcher.java
+        function: blockRequested
+        lines:
+        - 80
+        - 90
+    - guard: IsPeerRespondingToRangeRequest
+      actions:
+      - ProcessReceivedBlocks
+      - ImportGossipBlock
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/block/BlockFetcher.java
+        function: onBlockFetched
+        lines:
+        - 100
+        - 115
+    - guard: IsRangeSyncPeerTimedOut
+      actions:
+      - PenalizePeer
+      - HandleRangeSyncTimeout
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/block/BlockFetcher.java
+        function: onBlockFetchFailed
+        lines:
+        - 120
+        - 130
+  - id: regular_sync.processing_gossip_attestation
+    label: Processing Gossip Attestation
+    category: Attestation Processing
+    transitions:
+    - guard: IsAttestationAlreadySeen
+      actions:
+      - RecordAttestationPropagationMetrics
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/gossip/attestation/GossipAttestationManager.java
+        function: onGossipAttestation
+        lines:
+        - 72
+        - 75
+    - guard: 'TRUE'
+      actions:
+      - ProcessGossipAttestation
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/gossip/attestation/GossipAttestationManager.java
+        function: onGossipAttestation
+        lines:
+        - 76
+        - 80
+  - id: regular_sync.processing_gossip_aggregate
+    label: Processing Gossip Aggregate
+    category: Attestation Processing
+    transitions:
+    - guard: IsAggregateAlreadySeen
+      actions:
+      - RecordAggregatePropagationMetrics
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/gossip/aggregate/GossipAggregateManager.java
+        function: onGossipAggregate
+        lines:
+        - 78
+        - 81
+    - guard: 'TRUE'
+      actions:
+      - ProcessGossipAggregateAndProof
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/gossip/aggregate/GossipAggregateManager.java
+        function: onGossipAggregate
+        lines:
+        - 82
+        - 86
+  - id: regular_sync.updating_fork_choice
+    label: Updating Fork Choice
+    category: Fork Choice
+    transitions:
+    - guard: IsForkChoiceBlockOptimistic
+      actions:
+      - UpdateELStateInForkChoice
+      - NotifyELForkchoiceUpdated
+      next_state: regular_sync.checking_sync_status
+      evidence:
+        file: forkchoice/src/main/java/tech/pegasys/teku/forkchoice/ForkChoice.java
+        function: onBlock
+        lines:
+        - 230
+        - 245
+    - guard: 'TRUE'
+      actions:
+      - UpdateForkChoiceOnBlock
+      - UpdateForkChoiceOnAttestation
+      - PruneBlockTree
+      next_state: regular_sync.checking_sync_status
+      evidence:
+        file: forkchoice/src/main/java/tech/pegasys/teku/forkchoice/ForkChoice.java
+        function: onBlock
+        lines:
+        - 230
+        - 245
+  - id: regular_sync.checking_sync_status
+    label: Checking Sync Status
+    category: Sync Management
+    transitions:
+    - guard: IsNodeBehindSyncTolerance
+      actions:
+      - TransitionToInitialSyncing
+      - StartRangeSync
+      next_state: initial_sync.initializing
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: checkSyncStatus
+        lines:
+        - 195
+        - 200
+    - guard: 'TRUE'
+      actions:
+      - UpdateSyncProgress
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: sync/src/main/java/tech/pegasys/teku/sync/SyncService.java
+        function: checkSyncStatus
+        lines:
+        - 190
+        - 225
+_iteration: 10

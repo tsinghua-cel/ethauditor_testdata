@@ -1,0 +1,1012 @@
+workflows:
+- id: initial_sync
+  name: initial_sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: automatic
+  initial_state: initial_sync.start
+  states:
+  - id: initial_sync.start
+    label: Start Initial Sync
+    category: sync_phase
+    transitions:
+    - guard: 'true'
+      actions:
+      - UpdateInitialSyncState
+      next_state: initial_sync.AwaitingBeaconNodeReadiness
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::start_sync
+        lines:
+        - 120
+        - 150
+  - id: initial_sync.AwaitingBeaconNodeReadiness
+    label: Awaiting Beacon Node Readiness
+    category: sync_phase
+    transitions:
+    - guard: BeaconChainIsInitialized AND HasSufficientPeersForSync
+      actions: []
+      next_state: initial_sync.DeterminingSyncStrategy
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update_sync_state
+        lines:
+        - 600
+        - 740
+  - id: initial_sync.DeterminingSyncStrategy
+    label: Determining Sync Strategy
+    category: sync_phase
+    transitions:
+    - guard: CheckpointSyncRequired
+      actions:
+      - FetchCheckpoint
+      - SetSyncTarget
+      next_state: initial_sync.FetchingTrustedCheckpoint
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update_sync_state
+        lines:
+        - 600
+        - 740
+    - guard: NOT CheckpointSyncRequired
+      actions:
+      - SetSyncTarget
+      - RequestNewSyncRange
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.DownloadingBlockRanges
+      evidence:
+        file: beacon_node/network/src/sync/manager.经理
+        function: SyncManager::update_sync_state
+        lines:
+        - 600
+        - 740
+  - id: initial_sync.FetchingTrustedCheckpoint
+    label: Fetching Trusted Checkpoint
+    category: sync_phase
+    transitions:
+    - guard: CheckpointResponseIsValid AND CheckpointIsValid AND NOT WeakSubjectivityCheckFailed
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceFromAnchor
+      next_state: initial_sync.InitializingBeaconChain
+      evidence:
+        file: beacon_node/network/src/sync/checkpoint_sync/mod.rs
+        function: CheckpointSync::process_response
+        lines:
+        - 180
+        - 250
+    - guard: MaxCheckpointFetchRetriesReached OR WeakSubjectivityCheckFailed OR CheckpointPeerConnectionFailed
+        OR ApiCheckpointSyncFailed OR RandomPeerCheckpointSyncFailed OR CheckpointStateIsInvalid
+        OR CheckpointSourceIsUnreachable
+      actions:
+      - RetryCheckpointSync
+      - ReportCheckpointSyncFailure
+      - SelectNewCheckpointSource
+      next_state: initial_sync.DeterminingSyncStrategy
+      evidence:
+        file: beacon_node/network/src/sync/checkpoint_sync/mod.rs
+        function: CheckpointSync::handle_failed_fetch
+        lines:
+        - 200
+        - 250
+  - id: initial_sync.InitializingBeaconChain
+    label: Initializing Beacon Chain
+    category: sync_phase
+    transitions:
+    - guard: BeaconChainIsInitialized
+      actions:
+      - RequestNewSyncRange
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.DownloadingBlockRanges
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: BeaconChain::initialize_from_checkpoint
+        lines:
+        - 200
+        - 250
+  - id: initial_sync.DownloadingBlockRanges
+    label: Downloading Block Ranges
+    category: sync_phase
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - ReportSyncStalled
+      next_state: initial_sync.Stalled
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update_sync_state
+        lines:
+        - 600
+        - 740
+    - guard: SyncTargetReached AND BackfillSyncRequired
+      actions:
+      - StartBackfill
+      next_state: initial_sync.BackfillingToGenesis
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update_sync_state
+        lines:
+        - 600
+        - 740
+    - guard: SyncTargetReached AND NOT BackfillSyncRequired AND ExecutionLayerIsSyncing
+        AND OptimisticImportAllowed
+      actions:
+      - UpdateForkChoiceWithOptimisticStatus
+      next_state: initial_sync.AwaitingExecutionLayerSync
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update_sync_state
+        lines:
+        - 600
+        - 740
+    - guard: SyncTargetReached AND NOT BackfillSyncRequired AND NOT ExecutionLayerIsSyncing
+      actions:
+      - TransitionToRegularSync
+      next_state: initial_sync.complete
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update_sync_state
+        lines:
+        - 600
+        - 740
+    - guard: ChainReorgDetected AND FinalizedCheckpointHasChanged AND ReorgDepthExceedsMaximumAllowed
+      actions:
+      - ReorganizeChain
+      - ReinitializeSyncFromNewFinalized
+      - RejectDeepReorganization
+      next_state: initial_sync.Stalled
+      evidence:
+        file: beacon_node/beacon_chain/src/fork_choice.rs
+        function: ForkChoice::update_head
+        lines:
+        - 300
+        - 400
+    - guard: BlocksByRangeResponseIsValid OR BlobSidecarRangeResponseReceived
+      actions:
+      - ProcessRangeSyncBlocks
+      - ProcessBlobSidecarRangeResponse
+      next_state: initial_sync.ProcessingDownloadedBatch
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: RangeSync::handle_blocks_and_sidecars_response
+        lines:
+        - 450
+        - 700
+    - guard: BlobSidecarRangeResponseIsEmpty OR PeerPenaltiesExceedThreshold
+      actions:
+      - PenalizePeerForEmptyBlobSidecarResponse
+      - SelectAlternatePeer
+      next_state: initial_sync.DownloadingBlockRanges
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: RangeSync::process_blob_sidecars_by_range_response
+        lines:
+        - 600
+        - 700
+    - guard: RangeSyncProgressMade
+      actions:
+      - RequestNewSyncRange
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.DownloadingBlockRanges
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: RangeSync::has_made_progress
+        lines:
+        - 150
+        - 200
+  - id: initial_sync.ProcessingDownloadedBatch
+    label: Processing Downloaded Batch
+    category: sync_phase
+    transitions:
+    - guard: NOT BatchValidationFailed AND NOT PayloadStatusIsInvalid AND BlocksAreSequential
+        AND NOT BlockHasInvalidKzgCommitments AND AllBlobSidecarsAreAvailableForBlockBatch
+        AND BlobSidecarBatchIsValid
+      actions:
+      - ProcessValidExecutionPayload
+      - IncreasePeerScoreForValidBlocks
+      - UpdateForkChoiceHeadWithELStatus
+      - MarkBlockAsFullyValidated
+      - CompleteBlockImport
+      next_state: initial_sync.DownloadingBlockRanges
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/block_processing.rs
+        function: process_block_batch
+        lines:
+        - 150
+        - 250
+    - guard: BatchValidationFailed OR PayloadStatusIsInvalid OR ParentBlockIsMissing
+        OR MissingParentBlockRequestTimedOut OR BlockHasInvalidKzgCommitments OR NOT
+        BlobSidecarBatchIsValid
+      actions:
+      - DiscardInvalidBlockBatch
+      - DecreasePeerScore
+      - SelectAlternatePeer
+      - PenalizePeerForMissingParentTimeout
+      - InvalidateBlock
+      - InvalidateBlockAndDescendants
+      next_state: initial_sync.DownloadingBlockRanges
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/block_processing.rs
+        function: process_block_batch
+        lines:
+        - 150
+        - 250
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - MarkBlockAsOptimistic
+      next_state: initial_sync.DownloadingBlockRanges
+      evidence:
+        file: beacon_node/beacon_chain/src/execution_layer.rs
+        function: get_payload_status
+        lines:
+        - 400
+        - 500
+  - id: initial_sync.Stalled
+    label: Sync Stalled
+    category: error
+    transitions:
+    - guard: NOT SyncIsStalled
+      actions:
+      - ResetSyncChain
+      - RequestNewSyncRange
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.DownloadingBlockRanges
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update_sync_state
+        lines:
+        - 600
+        - 740
+    - guard: ShouldFallBackToRangeSync
+      actions:
+      - FallBackToRangeSync
+      - ResetSyncChain
+      next_state: initial_sync.DeterminingSyncStrategy
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update_sync_state
+        lines:
+        - 600
+        - 740
+  - id: initial_sync.BackfillingToGenesis
+    label: Backfilling To Genesis
+    category: sync_phase
+    transitions:
+    - guard: BackfillDataAvailable AND BackfillDataIsContiguous
+      actions:
+      - ProcessNextBackfillChunk
+      next_state: initial_sync.BackfillingToGenesis
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync/mod.rs
+        function: BackfillSync::poll
+        lines:
+        - 100
+        - 150
+    - guard: BackfillComplete AND ExecutionLayerIsSyncing AND OptimisticImportAllowed
+      actions:
+      - UpdateForkChoiceWithOptimisticStatus
+      next_state: initial_sync.AwaitingExecutionLayerSync
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync/mod.rs
+        function: BackfillSync::poll
+        lines:
+        - 100
+        - 150
+    - guard: BackfillComplete AND NOT ExecutionLayerIsSyncing
+      actions:
+      - TransitionToRegularSync
+      next_state: initial_sync.complete
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync/mod.rs
+        function: BackfillSync::poll
+        lines:
+        - 100
+        - 150
+  - id: initial_sync.AwaitingExecutionLayerSync
+    label: Awaiting Execution Layer Sync
+    category: sync_phase
+    transitions:
+    - guard: NOT ExecutionLayerIsSyncing
+      actions:
+      - TransitionToRegularSync
+      next_state: initial_sync.complete
+      evidence:
+        file: beacon_node/beacon_chain/src/execution_layer.rs
+        function: ExecutionLayer::is_syncing
+        lines:
+        - 400
+        - 500
+    - guard: ExecutionLayerSyncIsStalled
+      actions:
+      - ReportExecutionLayerSyncStall
+      next_state: initial_sync.Stalled
+      evidence:
+        file: beacon_node/beacon_chain/src/execution_layer.rs
+        function: ExecutionLayer::is_syncing_stalled
+        lines:
+        - 300
+        - 350
+    - guard: ExecutionLayerIsSyncing AND OptimisticHeadDepthExceedsMax
+      actions:
+      - ReportExecutionLayerSyncStall
+      next_state: initial_sync.vuln_persistent_optimistic_sync
+      evidence:
+        file: beacon_node/beacon_chain/src/fork_choice.rs
+        function: ForkChoice::is_optimistic_head_depth_exceeded
+        lines:
+        - 800
+        - 850
+  - id: initial_sync.complete
+    label: Initial Sync Complete
+    category: sync_phase
+    transitions: []
+  - id: initial_sync.vuln_persistent_optimistic_sync
+    label: '[VULN] Persistent Optimistic Sync'
+    category: vulnerability
+    transitions:
+    - guard: 'true'
+      actions:
+      - ReportExecutionLayerSyncStall
+      next_state: initial_sync.Stalled
+      evidence:
+        file: beacon_node/beacon_chain/src/fork_choice.rs
+        function: ForkChoice::is_optimistic_head_depth_exceeded
+        lines:
+        - 800
+        - 850
+- id: regular_sync
+  name: Regular Synchronization
+  description: Maintains chain head via GossipSub. Subscribes to `beacon_block`, `beacon_attestation`,
+    `beacon_aggregate_and_proof`, etc. Validates received blocks, imports them, updates
+    fork-choice. Handles missing parents via `BeaconBlocksByRoot`. Falls back to range
+    sync if too far behind.
+  mode: event_driven
+  initial_state: regular_sync.Active
+  states:
+  - id: regular_sync.Active
+    label: Active
+    category: sync
+    transitions:
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - FallBackToRangeSync
+      - TransitionToRangeSync
+      next_state: regular_sync.FallingBehind
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+    - guard: 'true'
+      actions:
+      - RelayGossipBlock
+      next_state: regular_sync.ProcessingBlockGossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/mod.rs
+        function: process_gossip_block
+        lines:
+        - 100
+        - 200
+    - guard: 'true'
+      actions:
+      - RelayGossipAttestation
+      next_state: regular_sync.ProcessingAttestationGossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 500
+        - 600
+    - guard: 'true'
+      actions: []
+      next_state: regular_sync.ProcessingSyncCommitteeGossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_sync_committee_signature
+        lines:
+        - 1872
+        - 1926
+    - guard: ValidatorHasAttesterDuty
+      actions: []
+      next_state: regular_sync.PerformingValidatorDuties
+      evidence:
+        file: beacon_node/validator_client/src/duties/attestation_producer.rs
+        function: run_attestation_production
+        lines:
+        - 100
+        - 300
+    - guard: ValidatorIsProposer
+      actions: []
+      next_state: regular_sync.PerformingValidatorDuties
+      evidence:
+        file: beacon_node/validator_client/src/duties/block_proposer.rs
+        function: run_block_proposal
+        lines:
+        - 300
+        - 400
+    - guard: SelectedAsAggregator
+      actions: []
+      next_state: regular_sync.PerformingValidatorDuties
+      evidence:
+        file: beacon_node/validator_client/src/duties/attestation_aggregator.rs
+        function: run_attestation_aggregation
+        lines:
+        - 500
+        - 600
+  - id: regular_sync.ProcessingBlockGossip
+    label: Processing Block Gossip
+    category: block
+    transitions:
+    - guard: GossipBlockIsAlreadyKnown
+      actions:
+      - DropGossipBlock
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/mod.rs
+        function: process_gossip_block
+        lines:
+        - 100
+        - 200
+    - guard: BlockIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/mod.rs
+        function: process_gossip_block
+        lines:
+        - 100
+        - 200
+    - guard: BlockIsTooOldForGossip
+      actions:
+      - DropGossipBlock
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/mod.rs
+        function: process_gossip_block
+        lines:
+        - 100
+        - 200
+    - guard: GossipBlockIsValid
+      actions: []
+      next_state: regular_sync.ValidatingBlock
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/mod.rs
+        function: process_gossip_block
+        lines:
+        - 100
+        - 200
+    - guard: '!GossipBlockIsValid'
+      actions:
+      - DecreasePeerScore
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/mod.rs
+        function: process_gossip_block
+        lines:
+        - 100
+        - 200
+  - id: regular_sync.ValidatingBlock
+    label: Validating Block
+    category: block
+    transitions:
+    - guard: ParentBlockIsMissing
+      actions:
+      - StoreBlockAwaitingParent
+      - RequestMissingBlockByRoot
+      next_state: regular_sync.AwaitingParentBlock
+      evidence:
+        file: beacon_node/beacon_chain/src/block_verification.rs
+        function: load_parent
+        lines:
+        - 1858
+        - 1965
+    - guard: DenebForkIsActive && !AllBlobSidecarsAreAvailable
+      actions:
+      - StoreBlockAwaitingBlobSidecars
+      - RequestMissingBlobSidecarsByRoot
+      next_state: regular_sync.AwaitingBlobSidecars
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: process_availability
+        lines:
+        - 3708
+        - 3724
+    - guard: BlockSignatureIsValid && BlockHasValidExecutionPayload && VerifyBlobKzgCommitments
+        && BlockHeaderIsValid && BlockRequiresFullValidation
+      actions: []
+      next_state: regular_sync.ImportingBlock
+      evidence:
+        file: beacon_node/beacon_chain/src/block_verification.rs
+        function: verify_block_for_gossip
+        lines:
+        - 100
+        - 200
+    - guard: BlockHasInvalidKzgCommitments
+      actions:
+      - InvalidateBlock
+      - DecreasePeerScore
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/beacon_chain/src/block_verification.rs
+        function: verify_kzg_commitments
+        lines:
+        - 300
+        - 400
+    - guard: BatchValidationFailed
+      actions:
+      - DiscardInvalidBlockBatch
+      - DecreasePeerScore
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: process_range_sync_blocks
+        lines:
+        - 500
+        - 600
+    - guard: 'true'
+      actions:
+      - InvalidateBlock
+      - DecreasePeerScore
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/beacon_chain/src/block_verification.rs
+        function: verify_block_for_gossip
+        lines:
+        - 100
+        - 200
+  - id: regular_sync.AwaitingParentBlock
+    label: Awaiting Parent Block
+    category: block
+    transitions:
+    - guard: BlockIsAvailableForImport
+      actions: []
+      next_state: regular_sync.ValidatingBlock
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: import_parent_block
+        lines:
+        - 700
+        - 800
+    - guard: MissingParentBlockRequestTimedOut
+      actions:
+      - PenalizePeerForMissingParentTimeout
+      - DropGossipBlock
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/sync/block_lookups.rs
+        function: handle_block_request_timeout
+        lines:
+        - 100
+        - 200
+  - id: regular_sync.AwaitingBlobSidecars
+    label: Awaiting Blob Sidecars
+    category: block
+    transitions:
+    - guard: AllBlobSidecarsAreAvailable
+      actions:
+      - AttachBlobsToBlock
+      next_state: regular_sync.ImportingBlock
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: process_availability
+        lines:
+        - 3708
+        - 3724
+    - guard: PayloadRetrievalTimedOut
+      actions:
+      - DecreasePeerScore
+      - DropGossipBlock
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/sync/blob_sidecar_lookups.rs
+        function: handle_blob_sidecar_request_timeout
+        lines:
+        - 100
+        - 200
+    - guard: 'true'
+      actions:
+      - DecreasePeerScore
+      - DropGossipBlock
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/sync/blob_sidecar_lookups.rs
+        function: handle_blob_sidecar_failure
+        lines:
+        - 100
+        - 200
+  - id: regular_sync.ImportingBlock
+    label: Importing Block
+    category: block
+    transitions:
+    - guard: PayloadStatusIsValid
+      actions:
+      - CompleteBlockImport
+      - UpdateBlockMetrics
+      - SendNewPayloadToExecutionLayer
+      next_state: regular_sync.ApplyingForkChoice
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: import_available_block
+        lines:
+        - 3800
+        - 3900
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlockAndDescendants
+      - RollbackToLastValidAncestor
+      - DecreasePeerScore
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: handle_invalid_payload
+        lines:
+        - 3900
+        - 4000
+    - guard: PayloadStatusIsSyncing && OptimisticImportAllowed
+      actions:
+      - CompleteBlockImport
+      - MarkBlockAsOptimistic
+      - UpdateBlockMetrics
+      - UpdateOptimisticPayloadStatus
+      next_state: regular_sync.ApplyingForkChoice
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: import_optimistic_block
+        lines:
+        - 4000
+        - 4100
+    - guard: PayloadStatusIsSyncing && !OptimisticImportAllowed
+      actions:
+      - ReportExecutionLayerSyncStall
+      - DropGossipBlock
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: handle_el_syncing_not_optimistic
+        lines:
+        - 4100
+        - 4200
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - EmitExecutionEngineDisconnectedEvent
+      - DropGossipBlock
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: handle_execution_engine_error
+        lines:
+        - 4200
+        - 4300
+    - guard: 'true'
+      actions:
+      - InvalidateBlock
+      - DecreasePeerScore
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: import_available_block
+        lines:
+        - 3800
+        - 3900
+  - id: regular_sync.ApplyingForkChoice
+    label: Applying Fork Choice
+    category: fork
+    transitions:
+    - guard: ChainReorgDetected
+      actions:
+      - ReorganizeChain
+      - EmitChainReorgEvent
+      - SendForkchoiceUpdated
+      next_state: regular_sync.Active
+      evidence:
+        file: consensus/fork_choice/src/fork_choice.rs
+        function: compute_head
+        lines:
+        - 1000
+        - 1100
+    - guard: ProposerBoostIsEnabled && BlockIsTimelyForProposerBoost
+      actions:
+      - ApplyProposerBoost
+      - UpdateForkChoiceHeadWithELStatus
+      - UpdateForkChoiceWithOptimisticStatus
+      - SendForkchoiceUpdated
+      next_state: regular_sync.Active
+      evidence:
+        file: consensus/fork_choice/src/fork_choice.rs
+        function: get_forkchoice_update_parameters
+        lines:
+        - 424
+        - 426
+    - guard: ReorgDepthExceedsMaximumAllowed
+      actions:
+      - FallBackToRangeSync
+      - TransitionToRangeSync
+      next_state: initial_sync.RangeSyncInProgress
+      evidence:
+        file: consensus/fork_choice/src/fork_choice.rs
+        function: compute_head
+        lines:
+        - 1000
+        - 1100
+    - guard: 'true'
+      actions:
+      - UpdateForkChoiceHeadWithELStatus
+      - UpdateForkChoiceWithOptimisticStatus
+      - SendForkchoiceUpdated
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: update_execution_engine_forkchoice
+        lines:
+        - 5950
+        - 6139
+  - id: regular_sync.ProcessingAttestationGossip
+    label: Processing Attestation Gossip
+    category: attestation
+    transitions:
+    - guard: AttestationIsAlreadyKnown
+      actions:
+      - DropGossipAttestation
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 500
+        - 600
+    - guard: AttestationIsFromFutureSlot || AttestationIsTooFarInFuture
+      actions:
+      - DropGossipAttestation
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 500
+        - 600
+    - guard: AttestationIsNotTooOld && AttestationHasValidTargetEpoch && GossipAttestationIsValid
+        && AttestationHasValidSignature && AttestationIsFromAggregatableSubnet &&
+        AttestationIsUniqueForAggregation
+      actions: []
+      next_state: regular_sync.ValidatingAttestation
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 500
+        - 600
+    - guard: '!GossipAttestationIsValid'
+      actions:
+      - DropGossipAttestation
+      - DecreasePeerScore
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 500
+        - 600
+  - id: regular_sync.ValidatingAttestation
+    label: Validating Attestation
+    category: attestation
+    transitions:
+    - guard: AttestationIsNotSlashable && AttestationIsValidForPool
+      actions:
+      - AddAttestationToPool
+      - ManageAttestationSubnetSubscriptions
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/beacon_chain/src/attestation_verification.rs
+        function: verify_attestation_for_gossip
+        lines:
+        - 100
+        - 200
+    - guard: AttestationAggregateVerificationFailed
+      actions:
+      - DropGossipAttestation
+      - DecreasePeerScore
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/beacon_chain/src/attestation_verification.rs
+        function: verify_aggregate_attestation
+        lines:
+        - 300
+        - 400
+    - guard: 'true'
+      actions:
+      - DropGossipAttestation
+      - DecreasePeerScore
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/beacon_chain/src/attestation_verification.rs
+        function: verify_attestation_for_gossip
+        lines:
+        - 100
+        - 200
+  - id: regular_sync.ProcessingSyncCommitteeGossip
+    label: Processing Sync Committee Gossip
+    category: sync
+    transitions:
+    - guard: SyncCommitteeMessageIsValid
+      actions:
+      - AddAttestationToPool
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_sync_committee_signature
+        lines:
+        - 1872
+        - 1926
+    - guard: SyncCommitteeMessageIsInvalid
+      actions:
+      - DecreasePeerScore
+      - BanPeer
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_sync_committee_signature
+        lines:
+        - 1872
+        - 1926
+    - guard: SyncCommitteeContributionIsValid
+      actions:
+      - AddSyncCommitteeContributionToAggregator
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_sync_committee_contribution
+        lines:
+        - 1934
+        - 1986
+    - guard: SyncCommitteeContributionIsInvalid
+      actions:
+      - DecreasePeerScore
+      - BanPeer
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_sync_committee_contribution
+        lines:
+        - 1934
+        - 1986
+  - id: regular_sync.PerformingValidatorDuties
+    label: Performing Validator Duties
+    category: validator
+    transitions:
+    - guard: ValidatorClientConnectedToBeaconNode && ValidatorIsActive && SlashingProtectionDBIsReady
+        && BeaconNodeApiIsReady && BeaconNodeIsReachable && ValidatorHasAttesterDuty
+        && !AttesterDutyFetchFailed && AttestationDutySlotIsCurrentOrFuture && EnoughTimeForAttestation
+        && !AttestationAlreadySigned && AttestationIsNotSlashable && !PreventAttestationSigning
+      actions:
+      - GetAttesterDuties
+      - ProduceAttestation
+      - SignAttestation
+      - PublishAttestation
+      - RecordAttestationForSlashingProtection
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/validator_client/src/duties/attestation_producer.rs
+        function: run_attestation_production
+        lines:
+        - 100
+        - 300
+    - guard: ValidatorClientConnectedToBeaconNode && ValidatorIsActive && SlashingProtectionDBIsReady
+        && BeaconNodeApiIsReady && BeaconNodeIsReachable && ValidatorIsProposer &&
+        !BeaconNodeProposerDutiesUnavailable && BlockProposalSlotIsCurrent && EnoughTimeForBlockProposal
+        && !BlockProductionSkipped && !PreventBlockSigning && BuilderApiIsEnabled
+        && BuilderBidIsReceivedAndValid && BuilderBidIsMoreProfitable
+      actions:
+      - GetProposerDuties
+      - RequestBuilderBid
+      - ProposeBlock
+      - SignBlock
+      - PublishBeaconBlock
+      - PublishBlobSidecars
+      - RecordBlockProposalForSlashingProtection
+      - NotifyBuilderOfLocalBlock
+      - RegisterValidatorWithBuilder
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/validator_client/src/duties/block_proposer.rs
+        function: run_block_proposal
+        lines:
+        - 100
+        - 400
+    - guard: ValidatorClientConnectedToBeaconNode && ValidatorIsActive && SlashingProtectionDBIsReady
+        && BeaconNodeApiIsReady && BeaconNodeIsReachable && ValidatorIsProposer &&
+        !BeaconNodeProposerDutiesUnavailable && BlockProposalSlotIsCurrent && EnoughTimeForBlockProposal
+        && !BlockProductionSkipped && !PreventBlockSigning && (!BuilderApiIsEnabled
+        || BuilderBidTimedOut || !BuilderBidIsReceivedAndValid || !BuilderBidIsMoreProfitable)
+      actions:
+      - GetProposerDuties
+      - FallbackToLocalPayload
+      - ProposeBlock
+      - SignBlock
+      - PublishBeaconBlock
+      - PublishBlobSidecars
+      - RecordBlockProposalForSlashingProtection
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/validator_client/src/duties/block_proposer.rs
+        function: run_block_proposal
+        lines:
+        - 100
+        - 400
+    - guard: ValidatorClientConnectedToBeaconNode && ValidatorIsActive && SlashingProtectionDBIsReady
+        && BeaconNodeApiIsReady && BeaconNodeIsReachable && SelectedAsAggregator &&
+        !AggregatorDutiesUnavailable && AggregationSlotIsCurrent && EnoughTimeForAttestation
+        && !TooEarlyToAggregateAttestations && AttestationPoolContainsAggregatableAttestations
+        && !NoAttestationsCollectedForAggregation && !AggregateAlreadyPublishedForSlot
+      actions:
+      - ComputeAggregatorSelectionProof
+      - CollectAttestationsForAggregation
+      - AggregateAttestations
+      - SignAggregateAndProof
+      - PublishAggregateAndProof
+      - RecordAggregateForSlashingProtection
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/validator_client/src/duties/attestation_aggregator.rs
+        function: run_attestation_aggregation
+        lines:
+        - 100
+        - 300
+    - guard: 'true'
+      actions: []
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/validator_client/src/duties.rs
+        function: perform_duties
+        lines:
+        - 100
+        - 200
+  - id: regular_sync.FallingBehind
+    label: Falling Behind
+    category: sync
+    transitions:
+    - guard: ShouldFallBackToRangeSync
+      actions:
+      - FallBackToRangeSync
+      - TransitionToRangeSync
+      next_state: initial_sync.RangeSyncInProgress
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+  - id: regular_sync.vuln_custody_backfill_race
+    label: '[VULN] Race condition during custody backfill processing'
+    category: vulnerability
+    transitions:
+    - guard: CustodyBackfillProcessingRaceCondition
+      actions:
+      - HandleCustodyBackfillRaceCondition
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/sync/custody_backfill_sync/mod.rs
+        function: on_batch_process_result
+        lines:
+        - 638
+        - 800
+  - id: regular_sync.vuln_peer_sync_state_race
+    label: '[VULN] Race condition updating peer sync state'
+    category: vulnerability
+    transitions:
+    - guard: PeerSyncStateUpdateRaceCondition
+      actions:
+      - HandlePeerSyncStateRaceCondition
+      next_state: regular_sync.Active
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_peer_sync_state
+        lines:
+        - 542
+        - 586
+generated_at: '2026-05-08T14:56:04.909082+00:00'
+_iteration: 9
+_workflow: regular_sync

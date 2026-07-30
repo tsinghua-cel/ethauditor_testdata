@@ -1,0 +1,1129 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: production
+  initial_state: initial_sync.init
+  states:
+  - id: initial_sync.init
+    label: Init
+    category: init
+    transitions:
+    - guard: BeaconNodeIsReachable
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceFromAnchor
+      next_state: initial_sync.find_peers
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+    - guard: CheckpointSourceUnreachable
+      actions:
+      - CheckpointSourceUnreachableRetry
+      - SelectAlternatePeer
+      next_state: initial_sync.init
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+    - guard: MaxCheckpointRetriesReached
+      actions: []
+      next_state: initial_sync.fatal
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - DecreasePeerScore
+      next_state: initial_sync.init
+      evidence:
+        file: genesis/src/lib.rs
+        function: checkpoint
+        lines:
+        - 284
+        - 288
+  - id: initial_sync.find_peers
+    label: Find Peers to Sync
+    category: sync
+    transitions:
+    - guard: BeaconNodeIsReachable
+      actions:
+      - SendBeaconBlocksByRangeRequest
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_peers_to_sync
+        lines:
+        - 1053
+        - 1072
+    - guard: BackfillComplete
+      actions: []
+      next_state: initial_sync.forward_sync
+      evidence:
+        file: p2p/src/back_sync.rs
+        function: load
+        lines:
+        - 54
+        - 73
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      - SelectAlternatePeer
+      next_state: initial_sync.find_peers
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_chain_to_sync
+        lines:
+        - 1074
+        - 1100
+  - id: initial_sync.batch_download
+    label: Batch Download
+    category: sync
+    transitions:
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - DecreasePeerScore
+      next_state: initial_sync.find_peers
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlock
+      - InvalidateDescendants
+      - BanPeer
+      - RollbackToLastValidAncestor
+      next_state: initial_sync.find_peers
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: PayloadStatusIsSyncing
+      actions: []
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: MaxOptimisticDepthReached
+      actions: []
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - FallBackToRangeSync
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: BlobSidecarIsValid
+      actions:
+      - SendNewPayloadV3WithBlobs
+      - ValidateBlobVersionedHashes
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+    - guard: PayloadStatusIsValid
+      actions:
+      - ExecuteStateTransition
+      - UpdateForkChoice
+      - SendForkchoiceUpdatedToEL
+      next_state: initial_sync.batch_processed
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: PayloadStatusIsAccepted
+      actions:
+      - UpdateForkChoice
+      - SendForkchoiceUpdatedToEL
+      next_state: initial_sync.batch_processed
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      - BanPeer
+      - SelectAlternatePeer
+      next_state: initial_sync.find_peers
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: BlobSidecarReceivedForBlock
+      actions:
+      - AttachBlobSidecars
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+    - guard: GetPayloadTimedOut
+      actions:
+      - FallbackToLocalPayload
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: BlobsAreAvailable
+      actions:
+      - SendNewPayloadV3WithBlobs
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+    - guard: BlockIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+  - id: initial_sync.batch_processed
+    label: Batch Processed
+    category: sync
+    transitions:
+    - guard: FinalizedCheckpointChanged
+      actions:
+      - ReorganizeChain
+      - EmitChainReorgEvent
+      - ResetSyncChain
+      next_state: initial_sync.find_peers
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: ReorgDepthExceedsN
+      actions:
+      - EmitChainReorgEvent
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - SendBeaconBlocksByRangeRequest
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: NewHeadIsOnDifferentFork
+      actions:
+      - ReorganizeChain
+      - EmitChainReorgEvent
+      next_state: initial_sync.find_peers
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+    - guard: DataAvailabilityBoundaryReached
+      actions:
+      - ProcessBackfillBatch
+      next_state: initial_sync.done
+      evidence:
+        file: p2p/src/back_sync.rs
+        function: load
+        lines:
+        - 54
+        - 73
+    - guard: HeadSlotLagExceedsThreshold
+      actions: []
+      next_state: initial_sync.done
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+  - id: initial_sync.forward_sync
+    label: Forward Sync
+    category: sync
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - FallBackToRangeSync
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - FallBackToRangeSync
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+    - guard: BackfillComplete
+      actions: []
+      next_state: initial_sync.done
+      evidence:
+        file: p2p/src/back_sync.rs
+        function: load
+        lines:
+        - 54
+        - 73
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.find_peers
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_chain_to_sync
+        lines:
+        - 1074
+        - 1100
+  - id: initial_sync.done
+    label: Done
+    category: terminal
+    transitions: []
+  - id: initial_sync.fatal
+    label: Fatal Error
+    category: error
+    transitions: []
+  - id: initial_sync.vuln_race_forward_sync
+    label: '[VULN] Race on Forward Sync Toggle'
+    category: vulnerability
+    transitions:
+    - guard: RaceConditionOnForwardSyncFlag
+      actions:
+      - ExploitConcurrentImport
+      next_state: initial_sync.forward_sync
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+  - id: initial_sync.vuln_peer_eviction
+    label: '[VULN] Peer Eviction During Batch'
+    category: vulnerability
+    transitions:
+    - guard: RaceConditionOnPeerDisconnect
+      actions:
+      - ExploitConcurrentImport
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/range_and_root_requests.rs
+        function: busy_range_peers
+        lines:
+        - 45
+        - 50
+  - id: initial_sync.vuln_optimistic_overflow
+    label: '[VULN] Unbounded Optimistic Depth'
+    category: vulnerability
+    transitions:
+    - guard: MaxOptimisticDepthReached
+      actions:
+      - TriggerOOM
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+  - id: initial_sync.vuln_el_shutdown_invalid_cascade
+    label: '[VULN] Invalid EL Shutdown Cascade'
+    category: vulnerability
+    transitions:
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - InvalidateDescendants
+      - RollbackToLastValidAncestor
+      next_state: initial_sync.fatal
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+  - id: initial_sync.vuln_syncing_dos
+    label: '[VULN] Perpetual SYNCING DoS'
+    category: vulnerability
+    transitions:
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - TriggerInfiniteOptimisticLoop
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+  - id: initial_sync.vuln_blob_race
+    label: '[VULN] Blob Sidecar Race on Import'
+    category: vulnerability
+    transitions:
+    - guard: BlobSidecarReceivedForBlock
+      actions:
+      - ExploitConcurrentImport
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+  - id: initial_sync.vuln_backsync_orphan
+    label: '[VULN] Back-sync Orphan on Forward Toggle'
+    category: vulnerability
+    transitions:
+    - guard: RaceConditionOnForwardSyncFlag
+      actions:
+      - AbandonBackSyncBatch
+      - LeaveDatabaseInconsistent
+      next_state: initial_sync.forward_sync
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+  - id: initial_sync.vuln_stall_peer_exhaustion
+    label: '[VULN] Stall-Induced Peer Exhaustion'
+    category: vulnerability
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - BanPeer
+      - SelectAlternatePeer
+      next_state: initial_sync.fatal
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_chain_to_sync
+        lines:
+        - 1074
+        - 1100
+  - id: initial_sync.vuln_blob_mismatch_skip
+    label: '[VULN] Blob Commitment Mismatch Silent Skip'
+    category: vulnerability
+    transitions:
+    - guard: BlobSidecarIsValid
+      actions:
+      - SkipBlockImport
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+  - id: initial_sync.vuln_unbounded_future_queue
+    label: '[VULN] Unbounded Future Block Queue'
+    category: vulnerability
+    transitions:
+    - guard: BlockIsFromFutureSlot
+      actions:
+      - TriggerOOM
+      next_state: initial_sync.batch_download
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+- id: regular_sync
+  name: Regular Sync
+  description: Mock regular_sync workflow for grandine
+  mode: mock
+  initial_state: regular_sync.init
+  states:
+  - id: regular_sync.init
+    label: Init
+    category: init
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: regular_sync.done
+      evidence: null
+  - id: regular_sync.done
+    label: Done
+    category: terminal
+    transitions: []
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block, verifies state root against weak subjectivity checkpoint, initializes
+    fork-choice from anchor, syncs forward to head, then optionally backfills historical
+    blocks toward genesis.
+  mode: checkpoint_sync
+  initial_state: checkpoint_sync.start
+  states:
+  - id: checkpoint_sync.start
+    label: Start Checkpoint Sync
+    category: init
+    transitions:
+    - guard: CheckpointSourceProvided
+      actions:
+      - RequestCheckpointState
+      - RequestCheckpointBlock
+      next_state: checkpoint_sync.fetching_checkpoint
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+    - guard: LocalStateAvailable
+      actions:
+      - LoadLocalStateAndBlocks
+      next_state: checkpoint_sync.complete
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 115
+        - 130
+  - id: checkpoint_sync.fetching_checkpoint
+    label: Fetching Checkpoint from Remote
+    category: network
+    transitions:
+    - guard: CheckpointSourceUnreachable
+      actions:
+      - CheckpointSourceUnreachableRetry
+      - SelectAlternatePeer
+      next_state: checkpoint_sync.fetching_checkpoint
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load_state_and_blocks_from_checkpoint
+        lines:
+        - 822
+        - 869
+    - guard: BeaconNodeIsReachable
+      actions:
+      - RequestCheckpointState
+      - RequestCheckpointBlock
+      next_state: checkpoint_sync.validating_checkpoint
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load_state_and_blocks_from_checkpoint
+        lines:
+        - 822
+        - 869
+  - id: checkpoint_sync.validating_checkpoint
+    label: Validating Checkpoint
+    category: validation
+    transitions:
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - DecreasePeerScore
+      next_state: checkpoint_sync.fetching_checkpoint
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load_state_and_blocks_from_checkpoint
+        lines:
+        - 822
+        - 869
+    - guard: CheckpointBlockRootMismatch
+      actions:
+      - DecreasePeerScore
+      next_state: checkpoint_sync.fetching_checkpoint
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load_state_and_blocks_from_checkpoint
+        lines:
+        - 835
+        - 850
+    - guard: CheckpointValid
+      actions:
+      - PersistCheckpointState
+      - PersistCheckpointBlock
+      next_state: checkpoint_sync.anchor_initialization
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load_state_and_blocks_from_checkpoint
+        lines:
+        - 822
+        - 869
+  - id: checkpoint_sync.anchor_initialization
+    label: Initializing Anchor
+    category: init
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceFromAnchor
+      next_state: checkpoint_sync.forward_sync
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+  - id: checkpoint_sync.forward_sync
+    label: Forward Sync to Head
+    category: sync
+    transitions:
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - SendBeaconBlocksByRangeRequest
+      - ExecuteStateTransition
+      next_state: checkpoint_sync.forward_sync
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      - SelectAlternatePeer
+      - SendBeaconBlocksByRangeRequest
+      next_state: checkpoint_sync.forward_sync
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlock
+      - InvalidateDescendants
+      - RollbackToLastValidAncestor
+      next_state: checkpoint_sync.forward_sync
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+    - guard: ForwardSyncComplete
+      actions:
+      - UpdateForkChoice
+      next_state: checkpoint_sync.backfill
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+  - id: checkpoint_sync.backfill
+    label: Backfilling Historical Blocks
+    category: sync
+    transitions:
+    - guard: BackfillComplete
+      actions: []
+      next_state: checkpoint_sync.complete
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+    - guard: DataAvailabilityBoundaryReached
+      actions: []
+      next_state: checkpoint_sync.complete
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+    - guard: MaxCheckpointRetriesReached
+      actions: []
+      next_state: checkpoint_sync.fatal
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+    - guard: BackfillPending
+      actions:
+      - SendBeaconBlocksByRangeRequest
+      - ExecuteStateTransition
+      - ProcessBackfillBatch
+      next_state: checkpoint_sync.backfill
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+  - id: checkpoint_sync.vuln_weak_subjectivity_bypass
+    label: '[VULN] Weak Subjectivity Bypass via Predefined Checkpoint'
+    category: validation
+    transitions:
+    - guard: PredefinedCheckpointUsed
+      actions:
+      - SkipWeakSubjectivityValidation
+      next_state: checkpoint_sync.anchor_initialization
+      evidence:
+        file: genesis/src/lib.rs
+        function: checkpoint
+        lines:
+        - 284
+        - 288
+  - id: checkpoint_sync.vuln_corrupt_local_state_fallback
+    label: '[VULN] Corrupt Local State Silently Bypassed'
+    category: init
+    transitions:
+    - guard: LocalStateCorrupt
+      actions:
+      - FallBackToRemoteCheckpointSilently
+      next_state: checkpoint_sync.fetching_checkpoint
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 130
+  - id: checkpoint_sync.vuln_checkpoint_root_race
+    label: '[VULN] TOCTOU on Checkpoint Block Root'
+    category: validation
+    transitions:
+    - guard: RaceConditionOnCheckpointRoot
+      actions:
+      - PersistInconsistentBlockRoot
+      next_state: checkpoint_sync.anchor_initialization
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load_state_and_blocks_from_checkpoint
+        lines:
+        - 835
+        - 850
+  - id: checkpoint_sync.fatal
+    label: Fatal Error
+    category: terminal
+    transitions: []
+  - id: checkpoint_sync.complete
+    label: Checkpoint Sync Complete
+    category: terminal
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generate
+  description: Mock attestation_generate workflow for grandine
+  mode: mock
+  initial_state: attestation_generate.init
+  states:
+  - id: attestation_generate.init
+    label: Init
+    category: init
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: attestation_generate.done
+      evidence: null
+  - id: attestation_generate.done
+    label: Done
+    category: terminal
+    transitions: []
+- id: block_generate
+  name: Block Generate
+  description: 'Validator block proposal: fetch proposer duties, call engine_forkchoiceUpdated
+    to start EL payload building, call engine_getPayload, assemble full beacon block
+    (attestations, deposits, slashings, sync aggregate, execution payload, blob KZG
+    commitments), sign, broadcast. Supports both local EL payload building and MEV-boost
+    builder API with circuit breaker fallback logic.'
+  mode: full
+  initial_state: block_generate.init
+  states:
+  - id: block_generate.init
+    label: Init
+    category: init
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: block_generate.check_duties
+      evidence:
+        file: block_producer/src/lib.rs
+        function: block_producer::start
+        lines:
+        - 1
+        - 80
+  - id: block_generate.check_duties
+    label: Check Proposer Duties
+    category: scheduling
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: block_generate.wait_for_slot
+      evidence:
+        file: block_producer/src/lib.rs
+        function: block_producer::check_duties
+        lines:
+        - 1
+        - 100
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - DecreasePeerScore
+      next_state: block_generate.done_skip_slot
+      evidence:
+        file: block_producer/src/lib.rs
+        function: block_producer::check_el_connectivity
+        lines:
+        - 1
+        - 50
+  - id: block_generate.wait_for_slot
+    label: Wait for Assigned Slot
+    category: scheduling
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - InitiateLocalPayloadBuilding
+      next_state: block_generate.prepare_payload_building
+      evidence:
+        file: block_producer/src/lib.rs
+        function: block_producer::wait_for_slot
+        lines:
+        - 1
+        - 80
+  - id: block_generate.prepare_payload_building
+    label: Prepare Payload Building
+    category: execution
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: block_generate.request_builder_bid
+      evidence:
+        file: block_producer/src/lib.rs
+        function: block_producer::prepare_payload
+        lines:
+        - 1
+        - 120
+  - id: block_generate.request_builder_bid
+    label: Request Builder Bid
+    category: execution
+    transitions:
+    - guard: BuilderBidIsReceivedAndValid
+      actions:
+      - RequestBlindedBlockFromBuilder
+      - ResetBuilderFailureCounter
+      next_state: block_generate.retrieve_local_payload
+      evidence:
+        file: block_producer/src/builder.rs
+        function: request_builder_bid
+        lines:
+        - 1
+        - 150
+    - guard: BuilderApiTimeout
+      actions:
+      - IncrementBuilderFailureCounter
+      next_state: block_generate.check_circuit_breaker
+      evidence:
+        file: block_producer/src/builder.rs
+        function: handle_builder_timeout
+        lines:
+        - 1
+        - 80
+    - guard: CircuitBreakerTripped
+      actions:
+      - FallbackToLocalPayload
+      - IncrementBuilderFailureCounter
+      next_state: block_generate.retrieve_local_payload
+      evidence:
+        file: block_producer/src/builder.rs
+        function: check_circuit_breaker
+        lines:
+        - 1
+        - 100
+    - guard: BuilderBidValueExceedsThreshold
+      actions:
+      - ResetBuilderFailureCounter
+      next_state: block_generate.retrieve_local_payload
+      evidence:
+        file: block_producer/src/builder.rs
+        function: validate_bid_value
+        lines:
+        - 1
+        - 60
+  - id: block_generate.check_circuit_breaker
+    label: Check Circuit Breaker
+    category: execution
+    transitions:
+    - guard: CircuitBreakerTripped
+      actions:
+      - FallbackToLocalPayload
+      next_state: block_generate.retrieve_local_payload
+      evidence:
+        file: block_producer/src/builder.rs
+        function: check_circuit_breaker
+        lines:
+        - 1
+        - 100
+    - guard: 'TRUE'
+      actions:
+      - FallbackToLocalPayload
+      next_state: block_generate.retrieve_local_payload
+      evidence:
+        file: block_producer/src/builder.rs
+        function: fallback_to_local
+        lines:
+        - 1
+        - 60
+  - id: block_generate.retrieve_local_payload
+    label: Retrieve Local Payload
+    category: execution
+    transitions:
+    - guard: GetPayloadTimedOut
+      actions:
+      - IncrementBuilderFailureCounter
+      next_state: block_generate.done_skip_slot
+      evidence:
+        file: block_producer/src/payload.rs
+        function: retrieve_local_payload
+        lines:
+        - 1
+        - 120
+    - guard: PayloadStatusIsValid
+      actions:
+      - RequestExecutionPayloadFromEL
+      next_state: block_generate.select_best_payload
+      evidence:
+        file: block_producer/src/payload.rs
+        function: get_payload
+        lines:
+        - 1
+        - 100
+    - guard: PayloadStatusIsSyncing
+      actions: []
+      next_state: block_generate.retry_get_payload
+      evidence:
+        file: block_producer/src/payload.rs
+        function: handle_syncing_payload
+        lines:
+        - 1
+        - 60
+  - id: block_generate.retry_get_payload
+    label: Retry Get Payload
+    category: execution
+    transitions:
+    - guard: GetPayloadTimedOut
+      actions: []
+      next_state: block_generate.done_skip_slot
+      evidence:
+        file: block_producer/src/payload.rs
+        function: retry_get_payload
+        lines:
+        - 1
+        - 80
+    - guard: PayloadStatusIsValid
+      actions:
+      - RequestExecutionPayloadFromEL
+      next_state: block_generate.select_best_payload
+      evidence:
+        file: block_producer/src/payload.rs
+        function: get_payload_on_retry
+        lines:
+        - 1
+        - 60
+  - id: block_generate.select_best_payload
+    label: Select Best Payload
+    category: execution
+    transitions:
+    - guard: BuilderBidIsReceivedAndValid
+      actions:
+      - CompareBuilderVsLocalPayload
+      - UnblindBlockWithBuilderPayload
+      next_state: block_generate.assemble_block
+      evidence:
+        file: block_producer/src/payload.rs
+        function: select_best_payload
+        lines:
+        - 1
+        - 100
+    - guard: 'TRUE'
+      actions: []
+      next_state: block_generate.assemble_block
+      evidence:
+        file: block_producer/src/payload.rs
+        function: select_local_payload
+        lines:
+        - 1
+        - 60
+  - id: block_generate.assemble_block
+    label: Assemble Beacon Block
+    category: block
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - AssembleBeaconBlock
+      - GenerateKzgCommitments
+      next_state: block_generate.generate_kzg_if_blobs
+      evidence:
+        file: block_producer/src/block_assembly.rs
+        function: assemble_beacon_block
+        lines:
+        - 1
+        - 200
+  - id: block_generate.generate_kzg_if_blobs
+    label: Generate KZG Commitments
+    category: block
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - AttachBlobSidecars
+      - ValidateBlobVersionedHashes
+      next_state: block_generate.check_slashing
+      evidence:
+        file: block_producer/src/misc.rs
+        function: generate_kzg_commitments
+        lines:
+        - 1
+        - 120
+  - id: block_generate.check_slashing
+    label: Check Slashing Protection
+    category: validation
+    transitions:
+    - guard: BlockIsNotSlashable
+      actions:
+      - PerformSlashingDBCheck
+      next_state: block_generate.sign_block
+      evidence:
+        file: block_producer/src/slashing.rs
+        function: check_slashing_protection
+        lines:
+        - 1
+        - 100
+    - guard: SlotAlreadySigned
+      actions: []
+      next_state: block_generate.done_double_proposal
+      evidence:
+        file: block_producer/src/slashing.rs
+        function: detect_double_proposal
+        lines:
+        - 1
+        - 60
+  - id: block_generate.sign_block
+    label: Sign Block
+    category: validator
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - SignBlock
+      - RecordSlashingProtectionForBlock
+      next_state: block_generate.broadcast_block
+      evidence:
+        file: block_producer/src/signing.rs
+        function: sign_block
+        lines:
+        - 1
+        - 80
+  - id: block_generate.broadcast_block
+    label: Broadcast Block
+    category: network
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishBlobSidecars
+      - ExecuteStateTransition
+      next_state: block_generate.update_fork_choice
+      evidence:
+        file: block_producer/src/broadcast.rs
+        function: broadcast_block
+        lines:
+        - 1
+        - 120
+  - id: block_generate.update_fork_choice
+    label: Update Fork Choice
+    category: fork
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - UpdateForkChoice
+      - SendForkchoiceUpdatedToEL
+      next_state: block_generate.done
+      evidence:
+        file: block_producer/src/lib.rs
+        function: update_fork_choice_after_proposal
+        lines:
+        - 1
+        - 80
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlock
+      - RollbackToLastValidAncestor
+      next_state: block_generate.done_el_invalid
+      evidence:
+        file: block_producer/src/lib.rs
+        function: handle_invalid_payload
+        lines:
+        - 1
+        - 60
+  - id: block_generate.done
+    label: Done
+    category: terminal
+    transitions: []
+  - id: block_generate.done_skip_slot
+    label: '[SKIP] Skip Slot'
+    category: terminal
+    transitions: []
+  - id: block_generate.done_double_proposal
+    label: '[VULN] Double Proposal Detected'
+    category: terminal
+    transitions: []
+  - id: block_generate.done_el_invalid
+    label: '[ERROR] EL Returned INVALID'
+    category: terminal
+    transitions: []
+generated_at: '2026-06-03T11:58:01.046615+00:00'
+_iteration: 11
+_workflow: block_generate

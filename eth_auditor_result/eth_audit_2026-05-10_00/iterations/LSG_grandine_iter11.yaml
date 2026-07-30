@@ -1,0 +1,602 @@
+workflows:
+- id: initial_sync
+  name: initial_sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: forward
+  initial_state: initial_sync.InitialEntry
+  states:
+  - id: initial_sync.InitialEntry
+    label: Initial Entry
+    category: sync
+    transitions:
+    - guard: NodeIsInInitialSync
+      actions: []
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon_chain/src/sync/mod.rs
+        function: handle_sync_event
+        lines:
+        - 20
+        - 30
+    - guard: IsPreGenesisSync
+      actions: []
+      next_state: initial_sync.PreGenesisSync
+      evidence:
+        file: beacon_chain/src/sync/mod.rs
+        function: handle_sync_event
+        lines:
+        - 25
+        - 35
+  - id: initial_sync.DetermineSyncTarget
+    label: Determine Sync Target
+    category: sync
+    transitions:
+    - guard: SyncTargetIsKnownAndValid
+      actions:
+      - UpdateSyncTarget
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon_chain/src/sync/manager.rs
+        function: determine_sync_target
+        lines:
+        - 100
+        - 110
+    - guard: CheckpointSyncRequired
+      actions: []
+      next_state: initial_sync.CheckpointSync
+      evidence:
+        file: beacon_chain/src/sync/manager.rs
+        function: determine_sync_target
+        lines:
+        - 115
+        - 125
+    - guard: CheckpointSyncNotRequired
+      actions: []
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon_chain/src/sync/manager.rs
+        function: determine_sync_target
+        lines:
+        - 130
+        - 140
+    - guard: MaxCheckpointRetriesExceeded
+      actions:
+      - SignalCheckpointSyncFailure
+      next_state: initial_sync.Failed
+      evidence:
+        file: beacon_chain/src/checkpoint.rs
+        function: handle_checkpoint_failure
+        lines:
+        - 200
+        - 210
+    - guard: SyncTargetReached
+      actions: []
+      next_state: initial_sync.Completed
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 509
+        - 509
+  - id: initial_sync.CheckpointSync
+    label: Performing Checkpoint Sync
+    category: sync
+    transitions:
+    - guard: CheckpointFetchSuccessful
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceFromAnchor
+      - PersistCheckpointState
+      next_state: initial_sync.BackfillSync
+      evidence:
+        file: beacon_chain/src/checkpoint.rs
+        function: process_checkpoint_data
+        lines:
+        - 150
+        - 160
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - HandleInvalidAnchorBlock
+      - HandleInvalidAnchorState
+      - SignalCheckpointSyncFailure
+      next_state: initial_sync.Failed
+      evidence:
+        file: beacon_chain/src/checkpoint.rs
+        function: handle_weak_subjectivity_failure
+        lines:
+        - 170
+        - 180
+    - guard: CheckpointSourceIsUnreachable
+      actions:
+      - ReportCheckpointSourceUnreachable
+      - RetryCheckpointFetch
+      next_state: initial_sync.CheckpointSync
+      evidence:
+        file: beacon_chain/src/checkpoint.rs
+        function: handle_unreachable_source
+        lines:
+        - 190
+        - 195
+    - guard: MaxCheckpointRetriesExceeded
+      actions:
+      - SignalCheckpointSyncFailure
+      next_state: initial_sync.Failed
+      evidence:
+        file: beacon_chain/src/checkpoint.rs
+        function: handle_checkpoint_failure
+        lines:
+        - 200
+        - 210
+  - id: initial_sync.BackfillSync
+    label: Performing Backfill Sync
+    category: sync
+    transitions:
+    - guard: BackfillSyncInProgress
+      actions:
+      - RequestBackfillBlocks
+      next_state: initial_sync.BackfillSync
+      evidence:
+        file: p2p/src/back_sync.rs
+        function: request_backfill_blocks
+        lines:
+        - 80
+        - 90
+    - guard: BackfillSyncCompleted
+      actions:
+      - RemoveBackSyncData
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: p2p/src/back_sync.rs
+        function: remove
+        lines:
+        - 108
+        - 111
+    - guard: BackfillSyncStalled
+      actions:
+      - NotifySyncProgressStalled
+      next_state: initial_sync.Stalled
+      evidence:
+        file: p2p/src/back_sync.rs
+        function: handle_stalled_progress
+        lines:
+        - 95
+        - 105
+  - id: initial_sync.SelectingPeer
+    label: Selecting Peer for Range Sync
+    category: peer
+    transitions:
+    - guard: RangeSyncPeerAvailable
+      actions:
+      - SelectBestPeerForRangeSync
+      - InitiateRangeSync
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_peers_to_sync
+        lines:
+        - 1053
+        - 1072
+    - guard: NoSuitablePeerForRangeSync
+      actions: []
+      next_state: initial_sync.Stalled
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_chain_to_sync
+        lines:
+        - 1089
+        - 1100
+  - id: initial_sync.RequestingData
+    label: Requesting Blocks and Blob Sidecars
+    category: network
+    transitions:
+    - guard: RangeSyncBatchReadyForImport
+      actions: []
+      next_state: initial_sync.ProcessingBatch
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: handle_sync_batch_ready
+        lines:
+        - 800
+        - 810
+    - guard: RangeSyncBatchTimedOut
+      actions:
+      - PenalizeAndRemoveUnresponsivePeer
+      - RequestBlocksFromNextPeer
+      next_state: initial_sync.Stalled
+      evidence:
+        file: p2p/src/range_and_root_requests.rs
+        function: busy_range_peers
+        lines:
+        - 45
+        - 50
+    - guard: RangeSyncPeerUnresponsive
+      actions:
+      - PenalizeAndRemoveUnresponsivePeer
+      - RequestBlocksFromNextPeer
+      next_state: initial_sync.Stalled
+      evidence:
+        file: p2p/src/range_and_root_requests.rs
+        function: handle_peer_unresponsive
+        lines:
+        - 60
+        - 70
+    - guard: RangeSyncResponseIsEmpty
+      actions:
+      - PenalizeAndRemoveUnresponsivePeer
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: handle_empty_response
+        lines:
+        - 820
+        - 825
+    - guard: RangeSyncBlockRequiresBlobSidecars
+      actions:
+      - RequestBlobSidecarsForBlock
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: request_missing_blob_sidecars
+        lines:
+        - 1200
+        - 1210
+    - guard: SyncTargetReached
+      actions: []
+      next_state: initial_sync.Completed
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 509
+        - 509
+    - guard: BlobSidecarsAreAvailableForBlock
+      actions: []
+      next_state: initial_sync.ProcessingBatch
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: handle_blob_sidecar_availability
+        lines:
+        - 1250
+        - 1260
+  - id: initial_sync.ProcessingBatch
+    label: Processing and Validating Batch
+    category: validation
+    transitions:
+    - guard: RangeSyncBatchIsValid
+      actions:
+      - UpdateForkChoiceOnBlockImport
+      next_state: initial_sync.ImportingBlocks
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: process_range_sync_batch
+        lines:
+        - 900
+        - 910
+    - guard: ExecutionEngineIsSyncing
+      actions:
+      - MarkBlockAsOptimistic
+      next_state: initial_sync.ImportingBlocks
+      evidence:
+        file: beacon_chain/src/block_processor.rs
+        function: process_optimistic_block
+        lines:
+        - 500
+        - 510
+    - guard: RangeSyncBatchFailedValidation
+      actions:
+      - HandleRangeSyncBatchValidationFailure
+      - RejectInvalidRangeSyncBatch
+      - PenalizePeerForBadBlock
+      - PenalizePeerForInvalidBlobSidecar
+      next_state: initial_sync.HandlingInvalidData
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: handle_invalid_range_batch
+        lines:
+        - 920
+        - 930
+    - guard: BlockContainsInvalidBlobSidecars
+      actions:
+      - MarkBlockAsInvalid
+      - DropInvalidBlobSidecars
+      - PenalizePeerForInvalidBlobSidecar
+      next_state: initial_sync.HandlingInvalidData
+      evidence:
+        file: beacon_chain/src/block_processor.rs
+        function: handle_invalid_blob_sidecars
+        lines:
+        - 520
+        - 530
+    - guard: BlobSidecarVerificationFailed
+      actions:
+      - MarkBlockAsInvalid
+      - DropInvalidBlobSidecars
+      - PenalizePeerForInvalidBlobSidecar
+      next_state: initial_sync.HandlingInvalidData
+      evidence:
+        file: beacon_chain/src/block_processor.rs
+        function: handle_blob_verification_failure
+        lines:
+        - 540
+        - 550
+    - guard: BlobSidecarsRequiredForBlockImport
+      actions:
+      - RequestMissingBlobSidecarsForRangeBatch
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: request_missing_blob_sidecars_for_batch
+        lines:
+        - 1280
+        - 1290
+  - id: initial_sync.ImportingBlocks
+    label: Importing Blocks and Updating Fork Choice
+    category: block
+    transitions:
+    - guard: RangeSyncCompleted
+      actions: []
+      next_state: initial_sync.Completed
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: check_range_sync_completion
+        lines:
+        - 950
+        - 960
+    - guard: SyncTargetReached
+      actions: []
+      next_state: initial_sync.Completed
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 509
+        - 509
+    - guard: FinalizedCheckpointHasChanged
+      actions:
+      - EmitChainReorgEvent
+      next_state: initial_sync.ReorgDetected
+      evidence:
+        file: beacon_chain/src/fork_choice_control.rs
+        function: handle_finalized_checkpoint_change
+        lines:
+        - 300
+        - 310
+    - guard: NewHeadIsOnDifferentFork
+      actions:
+      - EmitChainReorgEvent
+      next_state: initial_sync.ReorgDetected
+      evidence:
+        file: beacon_chain/src/fork_choice_control.rs
+        function: handle_new_head_fork
+        lines:
+        - 320
+        - 330
+    - guard: MaxOptimisticDepthExceeded
+      actions:
+      - PenalizeOptimisticChainTooDeep
+      - RollbackForkChoiceToLastValid
+      next_state: initial_sync.Stalled
+      evidence:
+        file: beacon_chain/src/fork_choice_control.rs
+        function: handle_optimistic_depth_exceeded
+        lines:
+        - 340
+        - 350
+    - guard: ExecutionEngineIsBehindFinalized
+      actions:
+      - SendForkchoiceUpdated
+      next_state: initial_sync.ImportingBlocks
+      evidence:
+        file: execution_layer/src/engine_api.rs
+        function: update_forkchoice
+        lines:
+        - 400
+        - 410
+    - guard: OptimisticImportAllowed
+      actions:
+      - UpdateOptimisticHead
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: execution_layer/src/engine_api.rs
+        function: update_optimistic_head
+        lines:
+        - 420
+        - 430
+    - guard: ExecutionPayloadLocallyValid
+      actions:
+      - SendExecutionPayloadWithBlobs
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: execution_layer/src/engine_api.rs
+        function: send_payload_with_blobs
+        lines:
+        - 440
+        - 450
+    - guard: CacheLockTimeout
+      actions:
+      - TriggerDoS
+      next_state: initial_sync.Failed
+      evidence:
+        file: fork_choice_control/src/state_at_slot_cache.rs
+        function: try_lock_cache
+        lines:
+        - 101
+        - 111
+  - id: initial_sync.ReorgDetected
+    label: Chain Reorganization Detected
+    category: fork
+    transitions:
+    - guard: ReorgDepthExceedsSafetyThreshold
+      actions:
+      - InvalidateBlockAndDescendants
+      - RollbackForkChoiceToLastValid
+      next_state: initial_sync.Failed
+      evidence:
+        file: beacon_chain/src/fork_choice_control.rs
+        function: handle_deep_reorg
+        lines:
+        - 360
+        - 370
+    - guard: FinalizedCheckpointHasChanged
+      actions:
+      - ReorganizeChain
+      - ResetSyncChain
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon_chain/src/fork_choice_control.rs
+        function: reorganize_on_finalized_change
+        lines:
+        - 380
+        - 390
+    - guard: NewHeadIsOnDifferentFork
+      actions:
+      - ReorganizeChain
+      - ResetSyncChain
+      next_state: initial_sync.DetermineSyncTarget
+      evidence:
+        file: beacon_chain/src/fork_choice_control.rs
+        function: reorganize_on_fork_switch
+        lines:
+        - 400
+        - 410
+  - id: initial_sync.Stalled
+    label: Synchronization Stalled
+    category: sync
+    transitions:
+    - guard: SyncProgressStalled
+      actions:
+      - NotifySyncProgressStalled
+      - ClearRangeSyncPeerState
+      - RequestBlocksFromNextPeer
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: handle_stalled_progress
+        lines:
+        - 1000
+        - 1010
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - NotifySyncProgressStalled
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: handle_head_lag
+        lines:
+        - 1020
+        - 1030
+    - guard: RangeSyncTooManyRetries
+      actions:
+      - StopRangeSync
+      - BanPeerTemporarily
+      next_state: initial_sync.Failed
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: handle_too_many_retries
+        lines:
+        - 1040
+        - 1050
+    - guard: NoSuitablePeerForRangeSync
+      actions:
+      - NotifySyncProgressStalled
+      next_state: initial_sync.vuln_infinite_stall_loop
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_chain_to_sync
+        lines:
+        - 1089
+        - 1100
+  - id: initial_sync.HandlingInvalidData
+    label: Handling Invalid Data or Malicious Peer
+    category: peer
+    transitions:
+    - guard: RangeSyncBatchFailedValidation
+      actions:
+      - PenalizePeerForBadBlock
+      - ReportInvalidRangeSyncBatch
+      - DisconnectPeer
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: handle_invalid_range_batch
+        lines:
+        - 920
+        - 930
+    - guard: BlockIsKnownInvalid
+      actions:
+      - MarkBlockAsInvalid
+      - InvalidateBlockAndDescendants
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: beacon_chain/src/block_processor.rs
+        function: handle_known_invalid_block
+        lines:
+        - 560
+        - 570
+    - guard: BlobSidecarVerificationFailed
+      actions:
+      - PenalizePeerForInvalidBlobSidecar
+      - DropInvalidBlobSidecars
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: beacon_chain/src/block_processor.rs
+        function: handle_blob_verification_failure
+        lines:
+        - 540
+        - 550
+  - id: initial_sync.PreGenesisSync
+    label: Waiting for Genesis
+    category: sync
+    transitions:
+    - guard: PreGenesisBlockAvailable
+      actions:
+      - RemoveBackSyncData
+      next_state: initial_sync.Completed
+      evidence:
+        file: genesis/src/lib.rs
+        function: finish
+        lines:
+        - 231
+        - 264
+    - guard: IsPreGenesisSync
+      actions: []
+      next_state: initial_sync.PreGenesisSync
+      evidence:
+        file: beacon_chain/src/sync/mod.rs
+        function: handle_sync_event
+        lines:
+        - 25
+        - 35
+  - id: initial_sync.Completed
+    label: Initial Sync Completed
+    category: sync
+    transitions:
+    - guard: SyncTargetReached
+      actions:
+      - SwitchToRegularSync
+      - SubscribeToAttestationSubnet
+      - ManagePersistentSubnets
+      - UpdateSyncMetrics
+      next_state: regular_sync.Running
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1396
+        - 1396
+  - id: initial_sync.Failed
+    label: Initial Sync Failed
+    category: sync
+    transitions: []
+  - id: initial_sync.vuln_infinite_stall_loop
+    label: '[VULN] Infinite Stall Loop'
+    category: dos
+    transitions: []
+generated_at: '2026-05-09T19:15:31.992169+00:00'
+_iteration: 11
+_workflow: initial_sync

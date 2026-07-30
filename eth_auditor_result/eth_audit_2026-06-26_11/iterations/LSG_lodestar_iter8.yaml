@@ -1,0 +1,486 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-downloads blocks from peers via BeaconBlocksByRange RPC to catch
+    up to the network's head.
+  mode: sequential
+  initial_state: initial_sync.idle
+  states:
+  - id: initial_sync.idle
+    label: Idle
+    category: control
+    transitions: []
+  - id: initial_sync.evaluating_peer
+    label: Evaluating Peer
+    category: p2p
+    transitions:
+    - guard: remote.finalizedEpoch < local.finalizedEpoch
+      actions:
+      - IgnorePeer
+      next_state: initial_sync.idle
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getPeerSyncType
+        lines:
+        - 31
+        - 36
+      method_calls:
+      - getPeerSyncType
+      normalized_methods:
+      - ValidatePeerStatus
+      scenario_ids:
+      - p2p_peer_status_gate
+      transition_type: normal
+    - guard: remote.finalizedEpoch >= local.finalizedEpoch
+      actions:
+      - DetermineSyncTarget
+      next_state: initial_sync.selecting_sync_type
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: addPeer
+        lines:
+        - 116
+        - 117
+      method_calls:
+      - getRangeSyncTarget
+      normalized_methods:
+      - SelectSyncTarget
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.selecting_sync_type
+    label: Selecting Sync Type
+    category: control
+    transitions:
+    - guard: remote.finalizedEpoch > local.finalizedEpoch && !forkChoice.hasBlock(remote.finalizedRoot)
+      actions:
+      - SelectFinalizedSync
+      next_state: initial_sync.managing_chains
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getRangeSyncType
+        lines:
+        - 98
+        - 100
+      method_calls:
+      - getRangeSyncType
+      normalized_methods:
+      - SwitchSyncMode
+      scenario_ids:
+      - reorg_during_sync
+      - target_drift_boundary
+      transition_type: boundary
+    - guard: '!(remote.finalizedEpoch > local.finalizedEpoch && !forkChoice.hasBlock(remote.finalizedRoot))'
+      actions:
+      - SelectHeadSync
+      next_state: initial_sync.managing_chains
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getRangeSyncType
+        lines:
+        - 101
+        - 102
+      method_calls:
+      - getRangeSyncType
+      normalized_methods:
+      - SwitchSyncMode
+      scenario_ids: []
+      transition_type: boundary
+  - id: initial_sync.managing_chains
+    label: Managing Sync Chains
+    category: control
+    transitions:
+    - guard: '!this.chains.get(syncType)'
+      actions:
+      - CreateNewSyncChain
+      next_state: initial_sync.managing_chains
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: addPeerOrCreateChain
+        lines:
+        - 249
+        - 268
+      method_calls:
+      - new SyncChain
+      normalized_methods:
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: normal
+    - guard: syncChain.isRemovable || syncChain.peers === 0 || syncChain.startEpochIsAfterSlot(localFinalizedSlot)
+      actions:
+      - RemoveStaleSyncChain
+      next_state: initial_sync.managing_chains
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: update
+        lines:
+        - 291
+        - 302
+      method_calls:
+      - this.chains.delete
+      normalized_methods:
+      - ClearStaleSyncState
+      scenario_ids:
+      - target_drift_boundary
+      transition_type: normal
+    - guard: this.status === SyncChainStatus.Stopped
+      actions:
+      - StartSyncChain
+      next_state: initial_sync.requesting_batches
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: startSyncing
+        lines:
+        - 183
+        - 194
+      method_calls:
+      - this.status = SyncChainStatus.Syncing
+      normalized_methods:
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.requesting_batches
+    label: Requesting Batches
+    category: control
+    transitions:
+    - guard: headSlot >= currentSlot - this.slotImportTolerance
+      actions:
+      - FinishInitialSync
+      next_state: initial_sync.completed
+      evidence:
+        file: packages/beacon-node/src/sync/sync.ts
+        function: state
+        lines:
+        - 144
+        - 149
+      method_calls:
+      - this.chain.forkChoice.getHead
+      normalized_methods:
+      - CheckSyncCompletion
+      scenario_ids: []
+      transition_type: normal
+    - guard: this.status === SyncChainStatus.Syncing
+      actions:
+      - SelectPeerAndPrepareBatchRequest
+      next_state: initial_sync.downloading_batch
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: requestBatches
+        lines:
+        - 372
+        - 387
+      method_calls:
+      - new ChainPeersBalancer
+      normalized_methods:
+      - RotateSyncPeer
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.downloading_batch
+    label: Downloading Batch
+    category: download
+    transitions:
+    - guard: this.config.getForkSeq(this.clock.currentSlot) >= ForkSeq.altair
+      actions:
+      - RequestBlocksByRangeV2
+      next_state: initial_sync.downloading_batch
+      evidence:
+        file: packages/beacon-node/src/network/network.ts
+        function: sendBeaconBlocksByRange
+        lines:
+        - 520
+        - 522
+      method_calls:
+      - this.config.getForkSeq
+      - this.sendReqRespRequest
+      normalized_methods:
+      - CheckP2PProtocolBoundary
+      - SendP2PRequest
+      scenario_ids: []
+      transition_type: boundary
+    - guard: res.err
+      actions:
+      - HandleDownloadError
+      next_state: initial_sync.penalizing_peer
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: sendBatch
+        lines:
+        - 469
+        - 473
+      method_calls:
+      - wrapError
+      normalized_methods:
+      - HandleP2PResponse
+      scenario_ids: []
+      transition_type: error
+    - guard: '!res.err'
+      actions:
+      - QueueBatchForProcessing
+      next_state: initial_sync.processing_batch
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: sendBatch
+        lines:
+        - 468
+        - 469
+      method_calls:
+      - this.downloadByRange
+      - batch.downloadingSuccess
+      normalized_methods:
+      - FetchBlocksByRange
+      - HandleP2PResponse
+      scenario_ids:
+      - empty_slot_sparse_response
+      transition_type: normal
+  - id: initial_sync.processing_batch
+    label: Processing Batch
+    category: apply
+    transitions:
+    - guard: AwaitingValidation state found after Processing
+      actions:
+      - ThrowInvalidBatchStateOrder
+      next_state: initial_sync.sync_chain_failed
+      evidence:
+        file: packages/beacon-node/src/sync/range/utils/batches.ts
+        function: validateBatchesStatus
+        lines:
+        - 20
+        - 21
+      method_calls:
+      - validateBatchesStatus
+      normalized_methods:
+      - AbortOrRestartSync
+      scenario_ids: []
+      transition_type: error
+    - guard: res.err
+      actions:
+      - IncrementProcessingAttempts
+      next_state: initial_sync.retrying_batch
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: processBatch
+        lines:
+        - 583
+        - 586
+      method_calls:
+      - wrapError
+      - batch.processingError
+      normalized_methods:
+      - RetryRangeRequest
+      scenario_ids:
+      - invalid_batch_retry
+      transition_type: error
+    - guard: '!res.err'
+      actions:
+      - MarkBatchAsProcessed
+      next_state: initial_sync.advancing_chain
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: processBatch
+        lines:
+        - 588
+        - 594
+      method_calls:
+      - batch.processingSuccess
+      - this.advanceChain
+      normalized_methods:
+      - ApplyBlockBatch
+      - AdvanceSyncProgress
+      scenario_ids:
+      - empty_slot_sparse_response
+      transition_type: normal
+  - id: initial_sync.advancing_chain
+    label: Advancing Chain Progress and Penalizing Peers
+    category: progress
+    transitions:
+    - guard: newLastEpochWithProcessBlocks > this.lastEpochWithProcessBlocks
+      actions:
+      - AdvanceChainProgress
+      next_state: initial_sync.advancing_chain
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: advanceChain
+        lines:
+        - 632
+        - 637
+      method_calls:
+      - this.batches.delete
+      normalized_methods:
+      - AdvanceSyncProgress
+      scenario_ids: []
+      transition_type: normal
+    - guard: 'true'
+      actions:
+      - PenalizeIncorrectPeers
+      next_state: initial_sync.requesting_batches
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: advanceChain
+        lines:
+        - 640
+        - 644
+      method_calls:
+      - batch.validationSuccess
+      - this.reportPeer
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids:
+      - invalid-batch-peer-penalty
+      transition_type: normal
+  - id: initial_sync.retrying_batch
+    label: Retrying Batch
+    category: recovery
+    transitions:
+    - guard: this.failedDownloadAttempts.length > MAX_BATCH_DOWNLOAD_ATTEMPTS
+      actions:
+      - FailSyncChainOnMaxDownloads
+      next_state: initial_sync.sync_chain_failed
+      evidence:
+        file: packages/beacon-node/src/sync/range/batch.ts
+        function: downloadingError
+        lines:
+        - 326
+        - 328
+      method_calls:
+      - new BatchError
+      normalized_methods:
+      - CheckStaticRequestLimits
+      - AbortOrRestartSync
+      scenario_ids:
+      - sync_stall
+      - p2p_static_request_limits
+      transition_type: static
+    - guard: this.failedDownloadAttempts.length <= MAX_BATCH_DOWNLOAD_ATTEMPTS
+      actions:
+      - ResetBatchToAwaitingDownload
+      next_state: initial_sync.requesting_batches
+      evidence:
+        file: packages/beacon-node/src/sync/range/batch.ts
+        function: downloadingError
+        lines:
+        - 330
+        - 330
+      method_calls:
+      - 'this.state = {status: BatchStatus.AwaitingDownload, blocks: this.state.blocks}'
+      normalized_methods:
+      - RetryRangeRequest
+      scenario_ids: []
+      transition_type: error
+    - guard: this.failedProcessingAttempts.length > MAX_BATCH_PROCESSING_ATTEMPTS
+      actions:
+      - FailSyncChainOnMaxProcessing
+      next_state: initial_sync.sync_chain_failed
+      evidence:
+        file: packages/beacon-node/src/sync/range/batch.ts
+        function: onProcessingError
+        lines:
+        - 416
+        - 418
+      method_calls:
+      - new BatchError
+      normalized_methods:
+      - CheckStaticRequestLimits
+      - AbortOrRestartSync
+      scenario_ids:
+      - sync_stall
+      - invalid_batch_retry
+      - p2p_static_request_limits
+      transition_type: static
+    - guard: this.failedProcessingAttempts.length <= MAX_BATCH_PROCESSING_ATTEMPTS
+      actions:
+      - ResetBatchAndBlocksToAwaitingDownload
+      next_state: initial_sync.requesting_batches
+      evidence:
+        file: packages/beacon-node/src/sync/range/batch.ts
+        function: onProcessingError
+        lines:
+        - 422
+        - 422
+      method_calls:
+      - 'this.state = {status: BatchStatus.AwaitingDownload, blocks: []}'
+      normalized_methods:
+      - RetryRangeRequest
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.penalizing_peer
+    label: Penalizing Peer
+    category: p2p
+    transitions:
+    - guard: RequestError
+      actions:
+      - ReportPeerAction
+      next_state: initial_sync.retrying_batch
+      evidence:
+        file: packages/beacon-node/src/network/reqresp/score.ts
+        function: onOutgoingReqRespError
+        lines:
+        - 22
+        - 70
+      method_calls:
+      - onOutgoingReqRespError
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+    - guard: onRateLimit
+      actions:
+      - ApplyFatalPeerAction
+      next_state: initial_sync.disconnecting_peer
+      evidence:
+        file: packages/beacon-node/src/network/reqresp/ReqRespBeaconNode.ts
+        function: onRateLimit
+        lines:
+        - 89
+        - 91
+      method_calls:
+      - peerRpcScores.applyAction
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.disconnecting_peer
+    label: Disconnecting Peer
+    category: p2p
+    transitions:
+    - guard: 'true'
+      actions:
+      - DisconnectPeer
+      next_state: initial_sync.requesting_batches
+      evidence:
+        file: packages/beacon-node/src/network/peers/peerManager.ts
+        function: disconnect
+        lines:
+        - 803
+        - 805
+      method_calls:
+      - this.libp2p.hangUp
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.sync_chain_failed
+    label: Sync Chain Failed
+    category: error
+    transitions:
+    - guard: BatchErrorCode.MAX_PROCESSING_ATTEMPTS
+      actions:
+      - ReportAllChainPeers
+      next_state: initial_sync.managing_chains
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: shouldReportPeerOnBatchError
+        lines:
+        - 706
+        - 709
+      method_calls:
+      - reportPeer
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.completed
+    label: Completed
+    category: completion
+    transitions: []
+generated_at: '2026-06-26T10:50:01.130724+00:00'
+_iteration: 8
+_workflow: initial_sync

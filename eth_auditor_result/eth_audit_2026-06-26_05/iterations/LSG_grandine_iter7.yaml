@@ -1,0 +1,446 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks and blobs from peers via range-based RPCs until
+    the local head catches up to the network target, then switch to regular sync.
+  mode: sequential
+  initial_state: initial_sync.awaiting_peers
+  states:
+  - id: initial_sync.awaiting_peers
+    label: Awaiting Peers
+    category: setup
+    transitions:
+    - guard: P2pToSync::AddPeer
+      actions:
+      - AddSyncPeer
+      next_state: initial_sync.awaiting_peers
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: run
+        lines:
+        - 269
+        - 271
+      method_calls:
+      - add_peer
+      normalized_methods:
+      - DiscoverOrTrackPeers
+      scenario_ids: []
+      transition_type: normal
+    - guard: find_chain_to_sync -> Some
+      actions:
+      - SelectNewSyncTarget
+      next_state: initial_sync.target_selected
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_peers_to_sync
+        lines:
+        - 1054
+        - 1055
+      method_calls:
+      - find_chain_to_sync
+      normalized_methods:
+      - SelectSyncTarget
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.target_selected
+    label: Target Selected
+    category: setup
+    transitions:
+    - guard: '''true'''
+      actions:
+      - RequestBlobsAndBlocksIfReady
+      next_state: initial_sync.building_batches
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: run
+        lines:
+        - 271
+      method_calls:
+      - request_blobs_and_blocks_if_ready
+      normalized_methods:
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.building_batches
+    label: Building Batches
+    category: processing
+    transitions:
+    - guard: ready_to_request_by_range()
+      actions:
+      - BuildBackSyncBatches
+      next_state: initial_sync.requesting_batches
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: request_data
+        lines:
+        - 900
+        - 902
+      method_calls:
+      - ready_to_request_by_range
+      - build_back_sync_batches
+      normalized_methods:
+      - AdvanceSyncProgress
+      - FetchBlocksByRange
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.requesting_batches
+    label: Requesting Batches
+    category: p2p
+    transitions:
+    - guard: SyncTarget::Block
+      actions:
+      - RequestBlocksByRange
+      next_state: initial_sync.awaiting_responses
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: retry_sync_batches
+        lines:
+        - 719
+        - 720
+      method_calls:
+      - request_id
+      - add_block_request_by_range
+      normalized_methods:
+      - SendP2PRequest
+      scenario_ids: []
+      transition_type: normal
+    - guard: SyncTarget::BlobSidecar
+      actions:
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.awaiting_responses
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: retry_sync_batches
+        lines:
+        - 719
+        - 720
+      method_calls:
+      - request_id
+      - add_blob_request_by_range
+      normalized_methods:
+      - SendP2PRequest
+      scenario_ids:
+      - blob-and-data-column-backsync
+      transition_type: normal
+    - guard: SyncTarget::DataColumnSidecar
+      actions:
+      - RequestDataByRange
+      next_state: initial_sync.awaiting_responses
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: request_batches
+        lines:
+        - 985
+        - 989
+      method_calls:
+      - request_id
+      - add_data_columns_request_by_range
+      normalized_methods:
+      - SendP2PRequest
+      scenario_ids:
+      - blob-and-data-column-backsync
+      transition_type: normal
+  - id: initial_sync.awaiting_responses
+    label: Awaiting Responses
+    category: p2p
+    transitions:
+    - guard: PeerReportReason::ExpiredSyncBatch
+      actions:
+      - ApplyMediumTolerancePenalty
+      next_state: initial_sync.handling_failed_batch
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: retry_sync_batches
+        lines:
+        - 712
+        - 718
+      method_calls:
+      - ReportPeer
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+    - guard: P2pToSync::RemovePeer
+      actions:
+      - FindRequestsForDisconnectedPeer
+      next_state: initial_sync.handling_failed_batch
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: run
+        lines:
+        - 272
+        - 273
+      method_calls:
+      - remove_peer
+      normalized_methods:
+      - ClearStaleSyncState
+      scenario_ids: []
+      transition_type: error
+    - guard: blocks_by_range_request_finished
+      actions:
+      - FinalizeBlocksByRangeRequest
+      next_state: initial_sync.validating_batch
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: blocks_by_range_request_finished
+        lines:
+        - 967
+        - 970
+      method_calls:
+      - request_by_range_finished
+      normalized_methods:
+      - HandleP2PResponse
+      scenario_ids: []
+      transition_type: normal
+    - guard: blobs_by_range_request_finished
+      actions:
+      - FinalizeBlobSidecarsByRangeRequest
+      next_state: initial_sync.validating_batch
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: blobs_by_range_request_finished
+        lines:
+        - 939
+        - 942
+      method_calls:
+      - request_by_range_finished
+      normalized_methods:
+      - HandleP2PResponse
+      scenario_ids:
+      - blob-and-data-column-backsync
+      transition_type: normal
+    - guard: data_columns_by_range_request_finished
+      actions:
+      - FinalizeDataColumnsByRangeRequest
+      next_state: initial_sync.validating_batch
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: data_columns_by_range_request_finished
+        lines:
+        - 1007
+        - 1011
+      method_calls:
+      - request_by_range_finished
+      normalized_methods:
+      - HandleP2PResponse
+      scenario_ids:
+      - blob-and-data-column-backsync
+      transition_type: normal
+  - id: initial_sync.validating_batch
+    label: Validating Batch
+    category: validation
+    transitions:
+    - guard: back_sync.verify_blocks -> Err
+      actions:
+      - ApplyMediumTolerancePenalty
+      - AddPeerToBackSyncBlacklist
+      next_state: initial_sync.handling_failed_batch
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: check_back_sync_progress
+        lines:
+        - 628
+        - 632
+      method_calls:
+      - verify_blocks
+      normalized_methods:
+      - ValidateBlockBatch
+      - PenalizePeer
+      scenario_ids:
+      - back-sync-peer-blacklist
+      transition_type: error
+    - guard: back_sync.verify_blocks -> Ok
+      actions:
+      - ImportBlockBatch
+      next_state: initial_sync.importing_blocks
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: check_back_sync_progress
+        lines:
+        - 628
+      method_calls:
+      - verify_blocks
+      normalized_methods:
+      - ValidateBlockBatch
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.importing_blocks
+    label: Importing Blocks
+    category: processing
+    transitions:
+    - guard: BlockBlobInfo::Missing
+      actions:
+      - RequestBlobsFromExecutionClient
+      next_state: initial_sync.fetching_blobs_from_el
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_block
+        lines:
+        - 604
+        - 612
+      method_calls:
+      - request_blobs_from_execution_engine
+      - delay_block_until_blobs
+      normalized_methods:
+      - FetchBlobSidecarsByRange
+      scenario_ids: []
+      transition_type: boundary
+  - id: initial_sync.fetching_blobs_from_el
+    label: Fetching Blobs from EL
+    category: p2p
+    transitions:
+    - guard: ExecutionEngine::get_blobs_v1 -> Ok
+      actions:
+      - RetryBlock
+      next_state: initial_sync.importing_blocks
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: retry_block
+        lines:
+        - 2959
+        - 2960
+      method_calls:
+      - get_blobs_v1
+      - retry_block
+      normalized_methods:
+      - HandleP2PResponse
+      - ApplyBlockBatch
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.handling_failed_batch
+    label: Handling Failed Batch
+    category: error_handling
+    transitions:
+    - guard: new_peer.is_some()
+      actions:
+      - RetrySyncBatch
+      next_state: initial_sync.requesting_batches
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: retry_batch
+        lines:
+        - 233
+        - 235
+      method_calls:
+      - retry_batch
+      normalized_methods:
+      - RetryRangeRequest
+      - RotateSyncPeer
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.checking_progress
+    label: Checking Progress
+    category: processing
+    transitions:
+    - guard: was_back_synced != is_back_synced && is_back_synced
+      actions:
+      - FinishBackSync
+      next_state: initial_sync.forward_syncing
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_back_synced
+        lines:
+        - 1371
+        - 1374
+      method_calls:
+      - set_back_synced
+      - cache_clear
+      normalized_methods:
+      - CheckSyncCompletion
+      - SwitchSyncMode
+      scenario_ids: []
+      transition_type: boundary
+    - guard: ready_to_request_by_range()
+      actions: []
+      next_state: initial_sync.building_batches
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: check_back_sync_progress
+        lines:
+        - 621
+        - 623
+      method_calls:
+      - ready_to_request_by_range
+      normalized_methods:
+      - AdvanceSyncProgress
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.forward_syncing
+    label: Forward Syncing
+    category: processing
+    transitions:
+    - guard: was_forward_synced && !is_forward_synced
+      actions:
+      - ClearStaleSyncState
+      next_state: initial_sync.restarting_sync
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1384
+        - 1390
+      method_calls:
+      - cache_clear
+      normalized_methods:
+      - ClearStaleSyncState
+      scenario_ids: []
+      transition_type: error
+    - guard: is_forward_synced == true
+      actions:
+      - SetForwardSynced
+      next_state: initial_sync.complete
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1381
+      method_calls:
+      - set_forward_synced
+      normalized_methods:
+      - CheckSyncCompletion
+      - CompleteInitialSync
+      scenario_ids: []
+      transition_type: boundary
+  - id: initial_sync.restarting_sync
+    label: Restarting Sync
+    category: error_handling
+    transitions:
+    - guard: '''true'''
+      actions:
+      - RequestBlobsAndBlocksIfReady
+      next_state: initial_sync.building_batches
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1389
+      method_calls:
+      - request_blobs_and_blocks_if_ready
+      normalized_methods:
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.complete
+    label: Sync Complete
+    category: terminal
+    transitions:
+    - guard: SyncToApi::SyncStatus
+      actions:
+      - UpdateSyncState
+      next_state: initial_sync.complete
+      evidence:
+        file: http_api/src/task.rs
+        function: handle_sync_statuses
+        lines:
+        - 169
+        - 172
+      method_calls:
+      - is_synced.set
+      normalized_methods:
+      - CompleteInitialSync
+      scenario_ids: []
+      transition_type: normal
+generated_at: '2026-06-26T04:29:29.288391+00:00'
+_iteration: 7
+_workflow: initial_sync

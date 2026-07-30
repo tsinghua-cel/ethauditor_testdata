@@ -1,0 +1,566 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: The process of bulk-downloading blocks from peers via BeaconBlocksByRange
+    to catch up to the network head. This includes peer discovery, chain selection,
+    batch downloading, processing, and error handling until the node is synced.
+  mode: sequential
+  initial_state: initial_sync.awaiting_peers
+  states:
+  - id: initial_sync.awaiting_peers
+    label: Awaiting Peers
+    category: peer_gate
+    transitions:
+    - guard: check_peer_relevance -> Some(irrelevant_reason)
+      actions:
+      - DisconnectPeer
+      next_state: initial_sync.awaiting_peers
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/rpc_methods.rs
+        function: process_status
+        lines: &id001
+        - 141
+        - 144
+      method_calls:
+      - check_peer_relevance
+      - goodbye_peer
+      normalized_methods:
+      - ValidatePeerStatus
+      - PenalizePeer
+      scenario_ids:
+      - p2p_peer_status_gate
+      transition_type: error
+    - guard: remote_sync_type -> PeerSyncType::Behind
+      actions:
+      - UpdatePeerSyncStatus
+      next_state: initial_sync.awaiting_peers
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: add_peer
+        lines: &id002
+        - 390
+        - 394
+      method_calls:
+      - remote_sync_type
+      - update_peer_sync_state
+      normalized_methods:
+      - ValidatePeerStatus
+      - DiscoverOrTrackPeers
+      scenario_ids:
+      - p2p_peer_status_gate
+      transition_type: normal
+    - guard: remote_sync_type -> PeerSyncType::Advanced
+      actions:
+      - AddPeerToRangeSync
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: add_peer
+        lines: &id003
+        - 395
+        - 398
+      method_calls:
+      - remote_sync_type
+      - range_sync.add_peer
+      normalized_methods:
+      - ValidatePeerStatus
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.syncing
+    label: Syncing
+    category: download
+    transitions:
+    - guard: block_is_known_to_fork_choice(target_root)
+      actions:
+      - PurgeOutdatedChains
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain_collection.rs
+        function: purge_outdated_chains
+        lines: &id004
+        - 409
+        - 412
+      method_calls:
+      - beacon_chain.block_is_known_to_fork_choice
+      normalized_methods:
+      - HandleTargetDrift
+      scenario_ids: []
+      transition_type: boundary
+    - guard: to_be_downloaded.start_slot >= target_head_slot
+      actions:
+      - CompleteChainSync
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: include_next_batch
+        lines: &id005
+        - 1260
+        - 1266
+      method_calls:
+      - to_be_downloaded.start_slot
+      normalized_methods:
+      - CheckSyncCompletion
+      scenario_ids: []
+      transition_type: boundary
+    - guard: in_buffer >= max_sync_batches
+      actions:
+      - PauseBatchDownloading
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: include_next_batch
+        lines: &id006
+        - 1271
+        - 1275
+      method_calls:
+      - batches.values().filter(...).count
+      normalized_methods:
+      - CheckStaticRequestLimits
+      scenario_ids:
+      - p2p_static_request_limits
+      transition_type: static
+    - guard: 'true'
+      actions:
+      - RequestNextBatch
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/sync/network_context.rs
+        function: send_blocks_by_range_request
+        lines: &id018
+        - 1160
+        - 1173
+      method_calls:
+      - network_send.send
+      normalized_methods:
+      - SendP2PRequest
+      scenario_ids: []
+      transition_type: normal
+    - guard: Response::BlocksByRange
+      actions:
+      - ProcessBlocksByRangeResponse
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/sync_methods.rs
+        function: process_chain_segment
+        lines: &id007
+        - 533
+        - 543
+      method_calls:
+      - process_chain_segment
+      normalized_methods:
+      - ApplyBlockBatch
+      scenario_ids: []
+      transition_type: normal
+    - guard: BatchProcessResult::Invalid
+      actions:
+      - RetryInvalidBatch
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: handle_invalid_batch
+        lines: &id008
+        - 776
+        - 780
+      method_calls:
+      - handle_invalid_batch
+      normalized_methods:
+      - RetryRangeRequest
+      scenario_ids:
+      - invalid_batch_retry
+      - blob_inclusion_proof_failure
+      transition_type: error
+    - guard: BatchProcessResult::FaultyFailure
+      actions:
+      - PenalizePeerAndRetryBatch
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: on_batch_process_result
+        lines: &id009
+        - 518
+        - 525
+      method_calls:
+      - update_batch_on_failure
+      - penalize_peer
+      normalized_methods:
+      - RetryRangeRequest
+      - PenalizePeer
+      scenario_ids:
+      - invalid_batch_retry
+      - blob_inclusion_proof_failure
+      transition_type: error
+    - guard: processing_id != batch_id
+      actions:
+      - LogUnexpectedBatchId
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: on_batch_process_result
+        lines: &id010
+        - 490
+        - 494
+      method_calls: []
+      normalized_methods: []
+      scenario_ids: []
+      transition_type: error
+    - guard: PeerDisconnected
+      actions:
+      - HandlePeerDisconnection
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: peer_disconnect
+        lines: &id011
+        - 514
+        - 519
+      method_calls:
+      - network.peer_disconnected
+      - self.inject_error
+      normalized_methods:
+      - ClearStaleSyncState
+      - RetryRangeRequest
+      scenario_ids: []
+      transition_type: error
+    - guard: CouplingError::DataColumnPeerFailure
+      actions:
+      - PenalizePeerAndRetryDataColumns
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: inject_error
+        lines: &id012
+        - 909
+        - 918
+      method_calls:
+      - report_peer
+      - update_batch_on_failure
+      normalized_methods:
+      - PenalizePeer
+      - RetryRangeRequest
+      scenario_ids: []
+      transition_type: error
+    - guard: RPCError
+      actions:
+      - HandleRpcError
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon_node/network/src/router.rs
+        function: on_rpc_error
+        lines: &id013
+        - 510
+        - 519
+      method_calls:
+      - send_to_sync
+      normalized_methods:
+      - RetryRangeRequest
+      scenario_ids: []
+      transition_type: error
+    - guard: RpcRequestSendError::NoPeer
+      actions:
+      - PauseSync
+      next_state: initial_sync.stalled
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync/mod.rs
+        function: send_batch
+        lines: &id014
+        - 889
+        - 898
+      method_calls:
+      - self.set_state
+      normalized_methods:
+      - DetectSyncStall
+      scenario_ids:
+      - sync_stall
+      transition_type: error
+    - guard: StopSignalReceived
+      actions:
+      - StopSync
+      next_state: initial_sync.stopped
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: stop_syncing
+        lines: &id015
+        - 822
+        - 825
+      method_calls:
+      - stop_syncing
+      normalized_methods:
+      - AbortOrRestartSync
+      scenario_ids: []
+      transition_type: normal
+    - guard: range_sync.state() -> None
+      actions:
+      - SetSyncStateCompleted
+      next_state: initial_sync.completed
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines: &id016
+        - 601
+        - 610
+      method_calls:
+      - range_sync.state
+      normalized_methods:
+      - CheckSyncCompletion
+      - CompleteInitialSync
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.stalled
+    label: Stalled
+    category: recovery
+    transitions:
+    - guard: fully_synced_peer_joined
+      actions:
+      - ResumeSync
+      next_state: initial_sync.awaiting_peers
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync/mod.rs
+        function: fully_synced_peer_joined
+        lines: &id017
+        - 288
+        - 292
+      method_calls:
+      - fully_synced_peer_joined
+      normalized_methods:
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.completed
+    label: Completed
+    category: completion
+    transitions: []
+  - id: initial_sync.stopped
+    label: Stopped
+    category: completion
+    transitions: []
+generated_at: '2026-06-29T08:35:21.230191+00:00'
+guards:
+- name: check_peer_relevance -> Some(irrelevant_reason)
+  category: error
+  description: Code-backed guard for `initial_sync.awaiting_peers` -> `initial_sync.awaiting_peers`.
+  evidence_file: beacon_node/network/src/network_beacon_processor/rpc_methods.rs
+  evidence_function: process_status
+  evidence_lines: *id001
+- name: remote_sync_type -> PeerSyncType::Behind
+  category: peer_gate
+  description: Code-backed guard for `initial_sync.awaiting_peers` -> `initial_sync.awaiting_peers`.
+  evidence_file: beacon_node/network/src/sync/manager.rs
+  evidence_function: add_peer
+  evidence_lines: *id002
+- name: remote_sync_type -> PeerSyncType::Advanced
+  category: peer_gate
+  description: Code-backed guard for `initial_sync.awaiting_peers` -> `initial_sync.syncing`.
+  evidence_file: beacon_node/network/src/sync/manager.rs
+  evidence_function: add_peer
+  evidence_lines: *id003
+- name: block_is_known_to_fork_choice(target_root)
+  category: boundary
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.syncing`.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain_collection.rs
+  evidence_function: purge_outdated_chains
+  evidence_lines: *id004
+- name: to_be_downloaded.start_slot >= target_head_slot
+  category: boundary
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.syncing`.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: include_next_batch
+  evidence_lines: *id005
+- name: in_buffer >= max_sync_batches
+  category: static
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.syncing`.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: include_next_batch
+  evidence_lines: *id006
+- name: Response::BlocksByRange
+  category: download
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.syncing`.
+  evidence_file: beacon_node/network/src/network_beacon_processor/sync_methods.rs
+  evidence_function: process_chain_segment
+  evidence_lines: *id007
+- name: BatchProcessResult::Invalid
+  category: error
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.syncing`.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: handle_invalid_batch
+  evidence_lines: *id008
+- name: BatchProcessResult::FaultyFailure
+  category: error
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.syncing`.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: on_batch_process_result
+  evidence_lines: *id009
+- name: processing_id != batch_id
+  category: error
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.syncing`.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: on_batch_process_result
+  evidence_lines: *id010
+- name: PeerDisconnected
+  category: error
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.syncing`.
+  evidence_file: beacon_node/network/src/sync/manager.rs
+  evidence_function: peer_disconnect
+  evidence_lines: *id011
+- name: CouplingError::DataColumnPeerFailure
+  category: error
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.syncing`.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: inject_error
+  evidence_lines: *id012
+- name: RPCError
+  category: error
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.syncing`.
+  evidence_file: beacon_node/network/src/router.rs
+  evidence_function: on_rpc_error
+  evidence_lines: *id013
+- name: RpcRequestSendError::NoPeer
+  category: error
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.stalled`.
+  evidence_file: beacon_node/network/src/sync/backfill_sync/mod.rs
+  evidence_function: send_batch
+  evidence_lines: *id014
+- name: StopSignalReceived
+  category: download
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.stopped`.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: stop_syncing
+  evidence_lines: *id015
+- name: range_sync.state() -> None
+  category: download
+  description: Code-backed guard for `initial_sync.syncing` -> `initial_sync.completed`.
+  evidence_file: beacon_node/network/src/sync/manager.rs
+  evidence_function: update_sync_state
+  evidence_lines: *id016
+- name: fully_synced_peer_joined
+  category: recovery
+  description: Code-backed guard for `initial_sync.stalled` -> `initial_sync.awaiting_peers`.
+  evidence_file: beacon_node/network/src/sync/backfill_sync/mod.rs
+  evidence_function: fully_synced_peer_joined
+  evidence_lines: *id017
+actions:
+- name: DisconnectPeer
+  category: error
+  description: Code-backed action on `initial_sync.awaiting_peers` when guard `check_peer_relevance
+    -> Some(irrelevant_reason)` is taken.
+  evidence_file: beacon_node/network/src/network_beacon_processor/rpc_methods.rs
+  evidence_function: process_status
+  evidence_lines: *id001
+- name: UpdatePeerSyncStatus
+  category: peer_gate
+  description: Code-backed action on `initial_sync.awaiting_peers` when guard `remote_sync_type
+    -> PeerSyncType::Behind` is taken.
+  evidence_file: beacon_node/network/src/sync/manager.rs
+  evidence_function: add_peer
+  evidence_lines: *id002
+- name: AddPeerToRangeSync
+  category: peer_gate
+  description: Code-backed action on `initial_sync.awaiting_peers` when guard `remote_sync_type
+    -> PeerSyncType::Advanced` is taken.
+  evidence_file: beacon_node/network/src/sync/manager.rs
+  evidence_function: add_peer
+  evidence_lines: *id003
+- name: PurgeOutdatedChains
+  category: boundary
+  description: Code-backed action on `initial_sync.syncing` when guard `block_is_known_to_fork_choice(target_root)`
+    is taken.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain_collection.rs
+  evidence_function: purge_outdated_chains
+  evidence_lines: *id004
+- name: CompleteChainSync
+  category: boundary
+  description: Code-backed action on `initial_sync.syncing` when guard `to_be_downloaded.start_slot
+    >= target_head_slot` is taken.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: include_next_batch
+  evidence_lines: *id005
+- name: PauseBatchDownloading
+  category: static
+  description: Code-backed action on `initial_sync.syncing` when guard `in_buffer
+    >= max_sync_batches` is taken.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: include_next_batch
+  evidence_lines: *id006
+- name: RequestNextBatch
+  category: download
+  description: Code-backed action on `initial_sync.syncing` when guard `true` is taken.
+  evidence_file: beacon_node/network/src/sync/network_context.rs
+  evidence_function: send_blocks_by_range_request
+  evidence_lines: *id018
+- name: ProcessBlocksByRangeResponse
+  category: download
+  description: Code-backed action on `initial_sync.syncing` when guard `Response::BlocksByRange`
+    is taken.
+  evidence_file: beacon_node/network/src/network_beacon_processor/sync_methods.rs
+  evidence_function: process_chain_segment
+  evidence_lines: *id007
+- name: RetryInvalidBatch
+  category: error
+  description: Code-backed action on `initial_sync.syncing` when guard `BatchProcessResult::Invalid`
+    is taken.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: handle_invalid_batch
+  evidence_lines: *id008
+- name: PenalizePeerAndRetryBatch
+  category: error
+  description: Code-backed action on `initial_sync.syncing` when guard `BatchProcessResult::FaultyFailure`
+    is taken.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: on_batch_process_result
+  evidence_lines: *id009
+- name: LogUnexpectedBatchId
+  category: error
+  description: Code-backed action on `initial_sync.syncing` when guard `processing_id
+    != batch_id` is taken.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: on_batch_process_result
+  evidence_lines: *id010
+- name: HandlePeerDisconnection
+  category: error
+  description: Code-backed action on `initial_sync.syncing` when guard `PeerDisconnected`
+    is taken.
+  evidence_file: beacon_node/network/src/sync/manager.rs
+  evidence_function: peer_disconnect
+  evidence_lines: *id011
+- name: PenalizePeerAndRetryDataColumns
+  category: error
+  description: Code-backed action on `initial_sync.syncing` when guard `CouplingError::DataColumnPeerFailure`
+    is taken.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: inject_error
+  evidence_lines: *id012
+- name: HandleRpcError
+  category: error
+  description: Code-backed action on `initial_sync.syncing` when guard `RPCError`
+    is taken.
+  evidence_file: beacon_node/network/src/router.rs
+  evidence_function: on_rpc_error
+  evidence_lines: *id013
+- name: PauseSync
+  category: error
+  description: Code-backed action on `initial_sync.syncing` when guard `RpcRequestSendError::NoPeer`
+    is taken.
+  evidence_file: beacon_node/network/src/sync/backfill_sync/mod.rs
+  evidence_function: send_batch
+  evidence_lines: *id014
+- name: StopSync
+  category: download
+  description: Code-backed action on `initial_sync.syncing` when guard `StopSignalReceived`
+    is taken.
+  evidence_file: beacon_node/network/src/sync/range_sync/chain.rs
+  evidence_function: stop_syncing
+  evidence_lines: *id015
+- name: SetSyncStateCompleted
+  category: state
+  description: The state of the sync process is set to 'Completed'.
+  evidence_file: beacon_node/network/src/sync/backfill_sync/mod.rs
+  evidence_function: on_batch_process_result
+  evidence_lines:
+  - 609
+- name: ResumeSync
+  category: recovery
+  description: Code-backed action on `initial_sync.stalled` when guard `fully_synced_peer_joined`
+    is taken.
+  evidence_file: beacon_node/network/src/sync/backfill_sync/mod.rs
+  evidence_function: fully_synced_peer_joined
+  evidence_lines: *id017

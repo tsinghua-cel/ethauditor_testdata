@@ -1,0 +1,1760 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks and blob sidecars from peers via Range RPC. The
+    node selects peers, pipelines requests, validates batches, applies state transitions,
+    and loops until the local head catches up to the network target.
+  mode: state_machine
+  initial_state: sync.idle
+  states:
+  - id: sync.idle
+    label: Idle / Startup
+    category: network
+    transitions:
+    - guard: HasSufficientPeers
+      actions:
+      - ProcessPeerStatus
+      next_state: sync.evaluating_peers
+      evidence:
+        file: packages/beacon-node/src/network/network.ts
+        function: getConnectedPeerSyncMeta
+        lines:
+        - 289
+        - 295
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'getConnectedPeerSyncMeta(peerId: PeerIdStr): PeerSyncMeta'
+  - id: sync.evaluating_peers
+    label: Evaluating Peer Chains
+    category: network
+    transitions:
+    - guard: IsSyncTargetValid
+      actions:
+      - UpdateSyncTarget
+      - RequestBlocksByRange
+      - RequestBlobSidecarsByRange
+      next_state: sync.downloading_batches
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getRangeSyncTarget
+        lines:
+        - 104
+        - 163
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: function getRangeSyncTarget(
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      - SelectAlternatePeer
+      next_state: sync.idle
+      evidence:
+        file: packages/beacon-node/src/sync/range/utils/updateChains.ts
+        function: prioritizeSyncChains
+        lines:
+        - 60
+        - 66
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'function prioritizeSyncChains(syncChains: SyncChain[]): SyncChain[]
+          {'
+  - id: sync.downloading_batches
+    label: Downloading Block Batches
+    category: network
+    transitions:
+    - guard: SyncBatchIsSequential
+      actions:
+      - ApplyBlockStateTransition
+      next_state: sync.processing_batches
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'getDebugState(): SyncChainDebugState'
+    - guard: SyncBatchValidationFailed
+      actions:
+      - DecreasePeerScore
+      - DisconnectPeer
+      - BanPeer
+      next_state: sync.evaluating_peers
+      evidence:
+        file: packages/beacon-node/src/network/peers/score/score.ts
+        function: updateState
+        lines:
+        - 134
+        - 143
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (prevState !== ScoreState.Banned && newState === ScoreState.Banned)
+  - id: sync.processing_batches
+    label: Processing Batches
+    category: state
+    transitions:
+    - guard: SyncTargetReached
+      actions:
+      - UpdateNodeSyncState
+      next_state: sync.completed
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'targetSlot: this.target.slot'
+    - guard: IsSyncTargetValid
+      actions:
+      - RequestNextBlockBatch
+      next_state: sync.downloading_batches
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getRangeSyncTarget
+        lines:
+        - 104
+        - 163
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'syncType: RangeSyncType; startEpoch: Slot; target: ChainTarget'
+    - guard: OptimisticImportAllowed
+      actions:
+      - MarkBlockAsOptimistic
+      next_state: sync.processing_batches
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'status: this.status'
+    - guard: FinalizedCheckpointChanged
+      actions:
+      - ResetSyncChain
+      - UpdateSyncTarget
+      next_state: sync.evaluating_peers
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getRangeSyncTarget
+        lines:
+        - 104
+        - 163
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: remote.finalizedEpoch > local.finalizedEpoch
+    - guard: SyncBatchValidationFailed
+      actions:
+      - DecreasePeerScore
+      - ResetSyncChain
+      next_state: sync.evaluating_peers
+      evidence:
+        file: packages/beacon-node/src/network/peers/score/score.ts
+        function: add
+        lines:
+        - 47
+        - 54
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: let newScore = this.lodestarScore + scoreDelta;
+  - id: sync.completed
+    label: Sync Completed
+    category: mode
+    transitions: []
+- id: regular_sync
+  name: Regular Sync
+  description: Maintains chain head via GossipSub, focusing heavily on continuous
+    sync committee message processing, aggregation, and light client service.
+  mode: online
+  initial_state: regular_sync.manage_subscriptions
+  states:
+  - id: regular_sync.manage_subscriptions
+    label: Manage Subscriptions
+    category: network
+    transitions:
+    - guard: IsSubnetRelevant
+      actions:
+      - SubscribeToSubnet
+      next_state: regular_sync.validate_message
+      evidence:
+        file: packages/beacon-node/src/network/subnets/syncnetsService.ts
+        function: addCommitteeSubscriptions
+        lines:
+        - 58
+        - 71
+        is_production: true
+        line_verified: true
+        test_reason: Not a test file, part of network subnets module handling gossipnet
+          subscriptions.
+        excerpt: "addCommitteeSubscriptions(subscriptions: CommitteeSubscription[]):\
+          \ void {\n    if (subscriptions.length > 0) {\n      this.subscribeToSubnets(subscriptions.map((sub)\
+          \ => sub.subnet));\n    }"
+  - id: regular_sync.validate_message
+    label: Validate Message
+    category: validation
+    transitions:
+    - guard: SyncCommitteeSignatureIsValid
+      actions:
+      - RecordNodeMetrics
+      next_state: regular_sync.process_sync_committee
+      evidence:
+        file: packages/beacon-node/src/chain/validation/syncCommittee.ts
+        function: validateSyncCommitteeSigOnly
+        lines:
+        - 86
+        - 98
+        is_production: true
+        line_verified: true
+        test_reason: Validation logic to process sync committee signature before acceptance.
+        excerpt: "async function validateSyncCommitteeSigOnly(\n  chain: IBeaconChain,\n\
+          \  headState: CachedBeaconStateAllForks,\n  syncCommittee: altair.SyncCommitteeMessage,\n\
+          \  prioritizeBls = false\n): Promise<void> {\n  const signatureSet = getSyncCommitteeSignatureSet(chain.config,\
+          \ chain.index2pubkey, headState, syncCommittee);\n  if (!(await chain.bls.verifySignatureSets([signatureSet],\
+          \ {batchable: true, priority: prioritizeBls}))) {\n    throw new SyncCommitteeError(GossipAction.REJECT"
+  - id: regular_sync.process_sync_committee
+    label: Process Sync Committee
+    category: state
+    transitions:
+    - guard: SignatureIsValid
+      actions:
+      - ApplyBlockStateTransition
+      next_state: regular_sync.aggregate_contributions
+      evidence:
+        file: packages/state-transition/src/block/processSyncCommittee.ts
+        function: processSyncAggregate
+        lines:
+        - 18
+        - 72
+        is_production: true
+        line_verified: true
+        test_reason: Core state transition code enforcing aggregate signatures before
+          state manipulation.
+        excerpt: "function processSyncAggregate(\n  state: CachedBeaconStateAllForks,\n\
+          \  block: altair.BeaconBlock,\n  verifySignatures = true\n): void {\n  const\
+          \ committeeIndices = state.epochCtx.currentSyncCommitteeIndexed.validatorIndices;\n\
+          \  if (verifySignatures) {"
+  - id: regular_sync.aggregate_contributions
+    label: Aggregate Contributions
+    category: validator
+    transitions:
+    - guard: HasSufficientPeers
+      actions:
+      - ProduceSyncCommitteeContribution
+      next_state: regular_sync.light_client_serve
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/syncContributionAndProofPool.ts
+        function: aggregate
+        lines:
+        - 216
+        - 241
+        is_production: true
+        line_verified: true
+        test_reason: Sync contribution pooling mechanism for processing validated
+          aggregates.
+        excerpt: "function aggregate(\n  bestContributionBySubnet: Map<number, SyncContributionFast>,\n\
+          \  metrics: Metrics | null = null\n): altair.SyncAggregate {\n  const syncCommitteeBits\
+          \ = BitArray.fromBitLen(SYNC_COMMITTEE_SIZE);\n  const signatures: Signature[]\
+          \ = [];"
+  - id: regular_sync.light_client_serve
+    label: Light Client Serve
+    category: network
+    transitions:
+    - guard: IsLightClientUpdateValid
+      actions:
+      - ProcessLightClientUpdate
+      next_state: regular_sync.handle_missing_blocks
+      evidence:
+        file: packages/beacon-node/src/chain/lightClient/index.ts
+        function: getBootstrap
+        lines:
+        - 303
+        - 339
+        is_production: true
+        line_verified: true
+        test_reason: Serving light client endpoints for validated components.
+        excerpt: "async getBootstrap(blockRoot: Uint8Array): Promise<LightClientBootstrap>\
+          \ {\n    const syncCommitteeWitness = await this.db.syncCommitteeWitness.get(blockRoot);"
+  - id: regular_sync.handle_missing_blocks
+    label: Handle Missing Blocks
+    category: network
+    transitions:
+    - guard: ParentBlockIsUnknown
+      actions:
+      - SelectAlternatePeer
+      next_state: regular_sync.manage_subscriptions
+      evidence:
+        file: packages/beacon-node/src/sync/unknownBlock.ts
+        function: bestPeerForPendingColumns
+        lines:
+        - 739
+        - 754
+        is_production: true
+        line_verified: true
+        test_reason: Sync logic checking peers to fetch unknown blocks/columns to
+          catch up to canonical chain head.
+        excerpt: "bestPeerForPendingColumns(pendingColumns: Set<number> | null, excludedPeers:\
+          \ Set<PeerIdStr>): PeerSyncMeta | null {\n    const eligiblePeers = this.filterPeers(pendingColumns,\
+          \ excludedPeers);\n    if (eligiblePeers.length === 0) {\n      return null;\n\
+          \    }\n    const sortedEligiblePeers = sortBy(\n      shuffle(eligiblePeers),\n\
+          \      (peerId) => this.activeRequests.get(peerId) ?? 0\n    );\n    const\
+          \ bestPeerId = sortedEligiblePeers[0];\n    this.onRequest(bestPeerId);\n\
+          \    return this.peersMeta.get(bestPeerId) ?? null;\n  }"
+- id: checkpoint_sync
+  name: checkpoint_sync
+  description: Fast bootstrap from a trusted finalized checkpoint, syncing forward
+    to head and backfilling history.
+  mode: state_machine
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Initialize Checkpoint Target
+    category: network
+    transitions:
+    - guard: IsSyncTargetValid
+      actions:
+      - DownloadCheckpointState
+      next_state: checkpoint_sync.validate_checkpoint
+      evidence:
+        file: packages/cli/src/cmds/beacon/initBeaconState.ts
+        function: initAndVerifyWeakSubjectivityState
+        lines:
+        - 34
+        - 86
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: initAndVerifyWeakSubjectivityState
+    - guard: MaxCheckpointRetriesReached
+      actions:
+      - HaltNodeOnCriticalError
+      next_state: checkpoint_sync.fatal_error
+      evidence: null
+  - id: checkpoint_sync.validate_checkpoint
+    label: Validate the fetched checkpoint state and block
+    category: validation
+    transitions:
+    - guard: CheckpointWithinWeakSubjectivityPeriod
+      actions:
+      - InitializeAnchorState
+      - InitiateHistoricalSync
+      next_state: checkpoint_sync.backfill_syncing
+      evidence:
+        file: packages/beacon-node/src/chain/initState.ts
+        function: checkAndPersistAnchorState
+        lines:
+        - 77
+        - 118
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'checkAndPersistAnchorState( config: ChainForkConfig, db: IBeaconDb,
+          logger: Logger, anchorState: BeaconStateAllForks, anchorStateBytes: Uint8Array,
+          { isWithinWeakSubjectivityPeriod, isCheckpointState, }: {isWithinWeakSubjectivityPeriod:
+          boolean; isCheckpointState: boolean} )'
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - HaltNodeOnCriticalError
+      next_state: checkpoint_sync.fatal_error
+      evidence:
+        file: packages/cli/src/cmds/beacon/initBeaconState.ts
+        function: initAndVerifyWeakSubjectivityState
+        lines:
+        - 34
+        - 86
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: throw new Error("Db state and checkpoint state are not compatible,
+          either clear the db or verify your checkpoint so
+  - id: checkpoint_sync.backfill_syncing
+    label: Backfilling Historical Blocks
+    category: state
+    transitions:
+    - guard: HistoricalBlockSyncCompleted
+      actions: []
+      next_state: checkpoint_sync.validate_ws_checkpoint
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (this.wsCheckpointHeader.slot >= this.syncAnchor.lastBackSyncedBlock.slot)
+          {
+  - id: checkpoint_sync.validate_ws_checkpoint
+    label: Validate Backfilled Checkpoint
+    category: validation
+    transitions:
+    - guard: StateRootMatchesCheckpoint
+      actions:
+      - UpdateNodeSyncState
+      next_state: checkpoint_sync.completed
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: const wsDbCheckpointBlock = await this.db.blockArchive.getByRoot(this.wsCheckpointHeader.root);
+          if (!wsDbC
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - HaltNodeOnCriticalError
+      next_state: checkpoint_sync.fatal_error
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (this.syncAnchor.lastBackSyncedBlock == null) { throw Error("Invalid
+          lastBackSyncedBlock for checkpoint validation"); }
+  - id: checkpoint_sync.completed
+    label: Checkpoint Sync Completed successfully
+    category: state
+    transitions: []
+  - id: checkpoint_sync.fatal_error
+    label: Terminal Node Error
+    category: state
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generate
+  description: 'Validator attestation duty workflow: fetches duties, waits for slot
+    time, fetches attestation data, checks slashing protection, signs, and broadcasts.'
+  mode: standard
+  initial_state: attestation_generate.init
+  states:
+  - id: attestation_generate.init
+    label: Initialize Duty
+    category: validator
+    transitions:
+    - guard: LocalNodeIsSyncing
+      actions:
+      - UpdateNodeSyncState
+      next_state: attestation_generate.completed
+      evidence:
+        file: packages/validator/src/util/logger.ts
+        function: error
+        lines:
+        - 17
+        - 31
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (e instanceof ApiError && e.status === 503) { this.isSyncing(e);
+          }
+    - guard: BeaconNodeIsReachable
+      actions:
+      - FetchAttesterDuties
+      next_state: attestation_generate.wait_for_slot
+      evidence: null
+  - id: attestation_generate.wait_for_slot
+    label: Wait For Slot
+    category: time
+    transitions:
+    - guard: IsTimeForAttestation
+      actions:
+      - RequestAttestationData
+      next_state: attestation_generate.validate_duty
+      evidence: null
+  - id: attestation_generate.validate_duty
+    label: Validate Duty
+    category: validator
+    transitions:
+    - guard: IsElectraActive
+      actions: []
+      next_state: attestation_generate.check_slashing
+      evidence:
+        file: packages/validator/src/services/validatorStore.ts
+        function: validateAttestationDuty
+        lines:
+        - 795
+        - 809
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: const isPostElectra = this.config.getForkSeq(data.slot) >= ForkSeq.electra;
+    - guard: ValidatorHasActiveDuties
+      actions: []
+      next_state: attestation_generate.check_slashing
+      evidence:
+        file: packages/validator/src/services/validatorStore.ts
+        function: validateAttestationDuty
+        lines:
+        - 795
+        - 809
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (!isPostElectra && duty.committeeIndex !== data.index) {
+  - id: attestation_generate.check_slashing
+    label: Check Slashing Protection
+    category: validator
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions:
+      - SignAttestation
+      next_state: attestation_generate.broadcast
+      evidence: null
+  - id: attestation_generate.broadcast
+    label: Broadcast Attestation
+    category: network
+    transitions:
+    - guard: ValidatorIsActive
+      actions:
+      - SubscribeToSubnet
+      - BroadcastAttestation
+      next_state: attestation_generate.pool
+      evidence: null
+  - id: attestation_generate.pool
+    label: Pool Attestation
+    category: validator
+    transitions:
+    - guard: AttestationIsTooOld
+      actions: []
+      next_state: attestation_generate.completed
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 109
+        - 161
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (slot < lowestPermissibleSlot) { return InsertOutcome.Old; }
+    - guard: AttestationIsDuplicate
+      actions: []
+      next_state: attestation_generate.completed
+      evidence:
+        file: packages/beacon-node/src/chain/seenCache/seenAttestationData.ts
+        function: add
+        lines:
+        - 80
+        - 105
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (cacheEntryByAttData.has(attDataBase64)) { return InsertOutcome.AlreadyKnown;
+          }
+    - guard: ValidatorIsActive
+      actions:
+      - PoolUnaggregatedAttestation
+      next_state: attestation_generate.completed
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 109
+        - 161
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'add( committeeIndex: CommitteeIndex, attestation: SingleAttestation,'
+  - id: attestation_generate.completed
+    label: Duty Completed
+    category: validator
+    transitions: []
+- id: block_generate
+  name: Validator Block Proposal Workflow
+  description: Manages the execution payload request, MEV-boost bidding, KZG commitment
+    generation, signing, and broadcasting for local block generation.
+  mode: state_machine
+  initial_state: block_generate.init
+  states:
+  - id: block_generate.init
+    label: Initialize Block Production
+    category: initialization
+    transitions:
+    - guard: IsProposerForSlot
+      actions:
+      - ScheduleBlockProduction
+      - UpdateHead
+      next_state: block_generate.prepare_body
+      evidence:
+        file: packages/fork-choice/src/forkChoice/forkChoice.ts
+        function: updateAndGetHead
+        lines:
+        - 207
+        - 231
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: updateAndGetHead
+  - id: block_generate.prepare_body
+    label: Produce Common Block Body
+    category: processing
+    transitions:
+    - guard: BuilderNetworkIsConfigured
+      actions:
+      - InitiatePayloadBuild
+      next_state: block_generate.fetch_payload
+      evidence:
+        file: packages/beacon-node/src/chain/produceBlock/produceBlockBody.ts
+        function: produceCommonBlockBody
+        lines:
+        - 636
+        - 701
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: produceCommonBlockBody
+  - id: block_generate.fetch_payload
+    label: Fetch Execution Payload
+    category: processing
+    transitions:
+    - guard: BuilderBidIsReceivedAndValid
+      actions:
+      - RequestBuilderBid
+      next_state: block_generate.evaluate_bid
+      evidence:
+        file: packages/beacon-node/src/api/impl/validator/index.ts
+        function: produceBuilderBlindedBlock
+        lines:
+        - 409
+        - 475
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: produceBuilderBlindedBlock
+    - guard: CircuitBreakerTripped
+      actions:
+      - FallbackToLocalPayload
+      next_state: block_generate.fetch_local_payload
+      evidence:
+        file: packages/beacon-node/src/api/impl/validator/index.ts
+        function: produceEngineBlockContents
+        lines:
+        - 477
+        - 558
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: produceEngineBlockContents
+  - id: block_generate.evaluate_bid
+    label: Evaluate Builder Bid
+    category: processing
+    transitions:
+    - guard: BuilderBidMeetsProfitThreshold
+      actions:
+      - SubmitBlindedBlock
+      next_state: block_generate.assemble_block
+      evidence: null
+    - guard: BuilderApiTimeout
+      actions:
+      - FallbackToLocalPayload
+      next_state: block_generate.fetch_local_payload
+      evidence: null
+  - id: block_generate.fetch_local_payload
+    label: Fetch Local Payload
+    category: processing
+    transitions:
+    - guard: IsLocalPayloadProfitable
+      actions:
+      - RetrieveExecutionPayload
+      next_state: block_generate.assemble_block
+      evidence: null
+  - id: block_generate.assemble_block
+    label: Assemble Block & Blobs
+    category: processing
+    transitions:
+    - guard: AreBlobsRequired
+      actions:
+      - GenerateKzgCommitments
+      - AttachBlobSidecars
+      next_state: block_generate.verify_header
+      evidence: null
+    - guard: BlockIsNotSlashable
+      actions:
+      - SignBeaconBlock
+      next_state: block_generate.broadcast
+      evidence:
+        file: packages/state-transition/src/block/processBlockHeader.ts
+        function: processBlockHeader
+        lines:
+        - 13
+        - 54
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: processBlockHeader
+  - id: block_generate.verify_header
+    label: Verify Block Header
+    category: validation
+    transitions:
+    - guard: BlockIsNotSlashable
+      actions:
+      - SignBeaconBlock
+      next_state: block_generate.broadcast
+      evidence:
+        file: packages/state-transition/src/block/processBlockHeader.ts
+        function: processBlockHeader
+        lines:
+        - 13
+        - 54
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: processBlockHeader
+  - id: block_generate.broadcast
+    label: Broadcast Block
+    category: network
+    transitions:
+    - guard: HasSufficientPeers
+      actions:
+      - PublishBlobSidecars
+      next_state: block_generate.done
+      evidence: null
+  - id: block_generate.done
+    label: Block Generation Complete
+    category: terminal
+    transitions: []
+- id: aggregate
+  name: aggregate
+  description: Validator attestation aggregation workflow
+  mode: validator
+  initial_state: aggregate.check_selection
+  states:
+  - id: aggregate.check_selection
+    label: Check Aggregator Selection
+    category: validator
+    transitions:
+    - guard: SelectedAsAggregator
+      actions:
+      - ComputeAggregatorSelectionProof
+      next_state: aggregate.pool_attestation
+      evidence:
+        file: packages/beacon-node/src/network/network.ts
+        function: shouldAggregate
+        lines:
+        - 331
+        - 333
+        is_production: true
+        line_verified: true
+        test_reason: Verifies aggregator selection before proceeding.
+        excerpt: return this.aggregatorTracker.shouldAggregate(subnet, slot);
+  - id: aggregate.pool_attestation
+    label: Pool Attestation
+    category: validation
+    transitions:
+    - guard: AttestationIsTooOld
+      actions: []
+      next_state: aggregate.drop_attestation
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 116
+        - 118
+        is_production: true
+        line_verified: true
+        test_reason: Checks if the attestation slot is before the lowest permissible
+          slot.
+        excerpt: "if (slot < lowestPermissibleSlot) {\n      return InsertOutcome.Old;\n\
+          \    }"
+    - guard: AttestationDataTimedOut
+      actions: []
+      next_state: aggregate.drop_attestation
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 121
+        - 123
+        is_production: true
+        line_verified: true
+        test_reason: Rejects gossip attestations that arrive too late.
+        excerpt: "if (!priority && this.clock.msFromSlot(slot) > this.config.getAggregateDueMs(fork))\
+          \ {\n      return InsertOutcome.Late;\n    }"
+    - guard: AttestationDataIsEquivalentForAggregation
+      actions:
+      - PoolUnaggregatedAttestation
+      next_state: aggregate.merge_attestation
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: aggregateAttestationInto
+        lines:
+        - 228
+        - 251
+        is_production: true
+        line_verified: true
+        test_reason: Aggregates the incoming attestation into the pooled aggregate.
+        excerpt: "aggregate.aggregationBits.set(bitIndex, true);\n  aggregate.signature\
+          \ = aggregateSignatures([aggregate.signature, signatureFromBytesNoCheck(attestation.signature)]);"
+  - id: aggregate.merge_attestation
+    label: Merge Attestation
+    category: validator
+    transitions:
+    - guard: AttestationIsDuplicate
+      actions: []
+      next_state: aggregate.drop_attestation
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: aggregateAttestationInto
+        lines:
+        - 245
+        - 247
+        is_production: true
+        line_verified: true
+        test_reason: Checks if the validator's bit is already set in the aggregate.
+        excerpt: "if (aggregate.aggregationBits.get(bitIndex) === true) {\n    return\
+          \ InsertOutcome.AlreadyKnown;\n  }"
+    - guard: AttestationDataIsEquivalentForAggregation
+      actions: []
+      next_state: aggregate.retrieve_aggregate
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: getAggregate
+        lines:
+        - 166
+        - 184
+        is_production: true
+        line_verified: true
+        test_reason: Proceeds to retrieve the aggregate when ready to publish.
+        excerpt: 'getAggregate(slot: Slot, dataRootHex: RootHex, committeeIndex: CommitteeIndex):
+          Attestation | null {'
+    - guard: SignatureIsValid
+      actions:
+      - PoolUnaggregatedAttestation
+      next_state: aggregate.vuln_corrupt_aggregate_signature
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: aggregateAttestationInto
+        lines:
+        - 250
+        - 251
+        is_production: true
+        line_verified: true
+        test_reason: signatureFromBytesNoCheck is used, which skips the G2 subgroup
+          check. An attacker can inject a point not on the curve subgroup to corrupt
+          the entire aggregate.
+        excerpt: aggregate.signature = aggregateSignatures([aggregate.signature, signatureFromBytesNoCheck(attestation.signature)]);
+  - id: aggregate.vuln_corrupt_aggregate_signature
+    label: '[VULN] Missing Subgroup Check on Merged Signature'
+    category: validation
+    transitions: []
+  - id: aggregate.retrieve_aggregate
+    label: Retrieve Aggregate
+    category: validator
+    transitions:
+    - guard: NoAttestationsCollected
+      actions:
+      - SkipEmptyAggregate
+      next_state: aggregate.done
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: getAggregate
+        lines:
+        - 171
+        - 174
+        is_production: true
+        line_verified: true
+        test_reason: Checks if any aggregate was actually pooled.
+        excerpt: "if (!aggregate) {\n      this.metrics?.opPool.attestationPool.getAggregateCacheMisses.inc();\n\
+          \      return null;\n    }"
+    - guard: AttestationDataIsEquivalentForAggregation
+      actions: []
+      next_state: aggregate.publish_aggregate
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: getAggregate
+        lines:
+        - 183
+        - 184
+        is_production: true
+        line_verified: true
+        test_reason: Returns the combined aggregate if found.
+        excerpt: return fastToAttestation(aggregate);
+  - id: aggregate.publish_aggregate
+    label: Publish Aggregate
+    category: network
+    transitions:
+    - guard: SelectedAsAggregator
+      actions:
+      - PublishAggregateAndProof
+      next_state: aggregate.done
+      evidence:
+        file: packages/beacon-node/src/network/network.ts
+        function: publishBeaconAggregateAndProof
+        lines:
+        - 376
+        - 385
+        is_production: true
+        line_verified: true
+        test_reason: Publishes the final signed aggregate and proof to gossip.
+        excerpt: "return this.publishGossip<GossipType.beacon_aggregate_and_proof>(\n\
+          \      {type: GossipType.beacon_aggregate_and_proof, boundary},\n      aggregateAndProof,\n\
+          \      {ignoreDuplicatePublishError: true}\n    );"
+  - id: aggregate.drop_attestation
+    label: Drop Attestation
+    category: validation
+    transitions: []
+  - id: aggregate.done
+    label: Done
+    category: validator
+    transitions: []
+- id: execute_layer_relation
+  name: Execute Layer Relation
+  description: Manages Engine API communication between Consensus Layer and Execution
+    Layer for block validation, payload status propagation, and optimistic sync transitions.
+  mode: continuous
+  initial_state: execute_layer_relation.idle
+  states:
+  - id: execute_layer_relation.idle
+    label: Idle / Wait for Block
+    category: waiting
+    transitions:
+    - guard: IsDenebActive
+      actions:
+      - SendNewPayloadV3WithBlobs
+      next_state: execute_layer_relation.awaiting_status
+      evidence:
+        file: packages/beacon-node/src/execution/engine/http.ts
+        function: notifyNewPayload
+        lines:
+        - 209
+        - 312
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: if (ForkSeq[fork] >= ForkSeq.deneb) { ... 'engine_newPayloadV3'
+  - id: execute_layer_relation.awaiting_status
+    label: Awaiting Payload Status
+    category: processing
+    transitions:
+    - guard: PayloadStatusIsValid
+      actions:
+      - UpdatePayloadStatus
+      - ClearOptimisticStatus
+      next_state: execute_layer_relation.valid
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'case ExecutionPayloadStatus.VALID: ... return ExecutionEngineState.SYNCED;'
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - UpdatePayloadStatus
+      - InvalidateBlockAndDescendants
+      - RollbackToLastValidAncestor
+      next_state: execute_layer_relation.invalid
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'case ExecutionPayloadStatus.INVALID:'
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - UpdatePayloadStatus
+      - MarkBlockAsOptimistic
+      - UpdateOptimisticSyncState
+      next_state: execute_layer_relation.optimistic
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'case ExecutionPayloadStatus.SYNCING:'
+    - guard: PayloadStatusIsAccepted
+      actions:
+      - UpdatePayloadStatus
+      - MarkBlockAsOptimistic
+      next_state: execute_layer_relation.optimistic
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'case ExecutionPayloadStatus.ACCEPTED:'
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - UpdatePayloadStatus
+      next_state: execute_layer_relation.offline
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'case ExecutionPayloadStatus.UNAVAILABLE: return ExecutionEngineState.OFFLINE;'
+  - id: execute_layer_relation.valid
+    label: Valid Payload
+    category: success
+    transitions:
+    - guard: LocalNodeIsSyncing
+      actions:
+      - UpdateNodeSyncState
+      - SendForkchoiceUpdated
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: packages/beacon-node/src/sync/sync.ts
+        function: isSyncing
+        lines:
+        - 131
+        - 134
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: return state === SyncState.SyncingFinalized || state === SyncState.SyncingHead;
+  - id: execute_layer_relation.optimistic
+    label: Optimistic Import
+    category: processing
+    transitions:
+    - guard: OptimisticImportAllowed
+      actions:
+      - SendForkchoiceUpdated
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: packages/beacon-node/src/api/impl/beacon/blocks/index.ts
+        function: getBlockV2
+        lines:
+        - 518
+        - 528
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: executionOptimistic
+  - id: execute_layer_relation.invalid
+    label: Invalid Payload
+    category: error
+    transitions:
+    - guard: LocalNodeIsSyncing
+      actions:
+      - SendForkchoiceUpdated
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: packages/beacon-node/src/sync/sync.ts
+        function: isSyncing
+        lines:
+        - 131
+        - 134
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'isSyncing(): boolean'
+  - id: execute_layer_relation.offline
+    label: Execution Engine Offline
+    category: error
+    transitions:
+    - guard: OptimisticImportAllowed
+      actions:
+      - MarkBlockAsOptimistic
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: ExecutionEngineState.OFFLINE
+generated_at: '2026-05-10T15:34:35.565173+00:00'
+guards:
+- name: SyncIsStalled
+  category: network
+  description: Checks if the sync process has stalled, meaning no blocks have been
+    processed for a certain period.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: CheckpointWithinWeakSubjectivityPeriod
+  category: validation
+  description: Validates if the checkpoint is within the weak subjectivity period
+    and recent enough to not violate weak subjectivity limits.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AttestationIsNotSlashable
+  category: validator
+  description: Checks the local slashing protection database to ensure the attestation
+    doesn't contradict previously signed attestations.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BuilderBidIsReceivedAndValid
+  category: exec
+  description: Validates the execution payload bid received from the builder API before
+    signing the blinded block.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SelectedAsAggregator
+  category: validator
+  description: Checks the VRF proof to determine if the local validator is selected
+    to aggregate attestations for the current slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PayloadStatusIsSyncing
+  category: exec
+  description: Checks if the execution engine returned a SYNCING status for the latest
+    payload, allowing optimistic sync.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ExecutionEngineDisconnected
+  category: exec
+  description: Detects if the Execution Layer engine is unreachable or offline during
+    payload requests or status upchecks.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BlockIsNotSlashable
+  category: validator
+  description: Verifies against the local slashing protection database that a newly
+    proposed block does not contradict any previously signed blocks by the same validator.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: OptimisticImportAllowed
+  category: exec
+  description: Determines if a block can be optimistically imported without full execution
+    validation while the execution engine is offline or currently syncing.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AttestationDataIsEquivalentForAggregation
+  category: validator
+  description: Ensures that individual attestations collected by an aggregator share
+    the exact same attestation data before they are combined into an aggregate and
+    proof.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PayloadStatusIsAccepted
+  category: exec
+  description: Distinguishes the ACCEPTED execution payload status from VALID or SYNCING,
+    indicating the payload is structurally valid but not fully verified against the
+    state.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: NoAttestationsCollected
+  category: validator
+  description: Determines if the aggregator has failed to collect any unaggregated
+    attestations from the subnet before building the aggregate and proof.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: FinalizedCheckpointChanged
+  category: fork
+  description: Checks if the finalized checkpoint has advanced during range sync or
+    regular block processing, which triggers downstream pruning and state updates.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: MaxCheckpointRetriesReached
+  category: network
+  description: Detects if the node has exhausted the maximum allowed number of attempts
+    to fetch a valid checkpoint state from the configured trusted URLs.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PayloadStatusIsInvalid
+  category: exec
+  description: Checks if the Execution Engine returned an INVALID status for a newly
+    provided payload, indicating consensus failure.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: HistoricalBlockSyncCompleted
+  category: state
+  description: Checks if the backward backfill of historical blocks from the weak
+    subjectivity checkpoint to genesis has successfully completed.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BuilderApiTimeout
+  category: exec
+  description: Detects if the request to the external block builder network for an
+    execution payload has exceeded the configured timeout limit.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: WeakSubjectivityCheckFailed
+  category: validation
+  description: Detects if a newly processed state or block conflicts with the configured
+    weak subjectivity checkpoint, preventing the import of an invalid historical chain.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BeaconNodeIsReachable
+  category: network
+  description: Verifies that the validator client can successfully establish a connection
+    to the beacon node API before requesting duties.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: CircuitBreakerTripped
+  category: exec
+  description: Detects if consecutive failures with the external Builder API exceed
+    a predefined threshold, automatically triggering a fallback to local payload generation.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: HasSufficientPeers
+  category: network
+  description: Determines if the node is connected to a minimum threshold of active
+    peers required to begin regular block sync or participate in gossip.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ParentBlockIsUnknown
+  category: block
+  description: Detects if a newly received gossip block references a parent block
+    that is not present in the local database.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SignatureIsValid
+  category: validation
+  description: Verifies that the BLS signature of a block, attestation, or aggregate
+    mathematically corresponds to the expected public key and message hash.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: LocalNodeIsSyncing
+  category: mode
+  description: Checks if the local node is currently in a syncing state, meaning it
+    should not broadcast attestations or perform proposer duties until fully synced.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ValidatorIsActive
+  category: validator
+  description: Verifies that a validator's activation epoch has passed and they have
+    not yet exited, indicating they are required to perform duties.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SyncCommitteeSignatureIsValid
+  category: validation
+  description: Cryptographically verifies the aggregated BLS signature from sync committee
+    participants against their respective public keys.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsProposerForSlot
+  category: validator
+  description: Verifies whether the local validator index matches the designated block
+    proposer for the current or upcoming slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SyncTargetReached
+  category: network
+  description: Determines if the ongoing range sync has successfully reached its target
+    slot, signaling a transition from bulk sync to regular gossip sync.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsDenebActive
+  category: fork
+  description: Verifies if the Deneb fork schedule is currently active at a given
+    slot or epoch to strictly enforce blob and KZG validation rules.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: StateRootMatchesCheckpoint
+  category: state
+  description: Verifies that the downloaded beacon state's root hash strictly matches
+    the expected root from the configured trusted checkpoint before initializing the
+    anchor.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AttestationIsTooOld
+  category: time
+  description: Checks if an incoming gossip attestation is older than the allowed
+    propagation window, preventing the processing of stale votes.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsLocalPayloadProfitable
+  category: exec
+  description: Compares the MEV value of the execution payload built by the local
+    execution engine against an external builder bid to determine the most profitable
+    option.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsSyncTargetValid
+  category: network
+  description: Evaluates whether the proposed target slot and root for an ongoing
+    bulk sync operation remain valid compared to the node's current knowledge of the
+    chain.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsElectraActive
+  category: fork
+  description: Verifies if the Electra fork schedule is currently active at a given
+    slot or epoch to enforce new validation rules such as EIP-7549 or EIP-7251.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AttestationIsDuplicate
+  category: validation
+  description: Evaluates if a received unaggregated attestation already exists in
+    the local mempool, preventing redundant verification and processing.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SyncBatchIsSequential
+  category: network
+  description: Verifies that a received batch of blocks during range sync has contiguous
+    slot numbers and correct parent-child root linkages.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsSubnetRelevant
+  category: network
+  description: Evaluates whether an incoming gossip message belongs to a subnet the
+    node is actively tracking or subscribed to before attempting full validation.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AttestationDataTimedOut
+  category: validator
+  description: Checks if the request to fetch attestation data from the beacon node
+    has exceeded the configured timeout duration.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SyncBatchValidationFailed
+  category: network
+  description: Detects if an entire batch of blocks received during range sync fails
+    consensus validation, triggering a peer penalty and batch retry.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsTimeForAttestation
+  category: time
+  description: Checks if the node's local clock has reached the one-third mark of
+    the current slot, signaling validators to broadcast their unaggregated attestations.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BuilderNetworkIsConfigured
+  category: exec
+  description: Verifies that the validator client has a configured and active connection
+    to an external builder network before attempting to request a bid.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsLightClientUpdateValid
+  category: validation
+  description: Cryptographically verifies the signatures and sync committee participation
+    in an incoming Altair light client update before storing or broadcasting it.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PayloadStatusIsValid
+  category: exec
+  description: Checks if the Execution Engine returned a VALID status for a newly
+    provided payload, confirming full state execution validity.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AreBlobsRequired
+  category: block
+  description: Evaluates the active fork schedule to determine if blob sidecars must
+    be present and validated for the current block.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BuilderBidMeetsProfitThreshold
+  category: exec
+  description: Determines if the external builder bid exceeds the local execution
+    payload value by the configured minimum profit threshold before accepting the
+    bid.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ValidatorHasActiveDuties
+  category: validator
+  description: Evaluates whether the validator client possesses any upcoming proposal
+    or attestation duties in the current epoch to optimize duty polling and subnet
+    subscriptions.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+actions:
+- name: ResetSyncChain
+  category: network
+  description: Resets the sync target and clears active sync tasks when a stall or
+    invalid chain is detected.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SelectAlternatePeer
+  category: network
+  description: Disconnects an unresponsive or adversarial peer and selects a new peer
+    for block sync.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SubscribeToSubnet
+  category: network
+  description: Subscribes the node to the appropriate gossip subnet to broadcast the
+    generated attestation.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: GenerateKzgCommitments
+  category: block
+  description: Computes the KZG commitments for the block's blobs when constructing
+    a Deneb block.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: InvalidateBlockAndDescendants
+  category: exec
+  description: Marks a block and all of its descendants as invalid in the fork choice
+    store when the execution layer rejects a payload.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: RollbackToLastValidAncestor
+  category: fork
+  description: Rollback the beacon chain head to the last known valid execution payload
+    ancestor after an invalidation.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PublishBlobSidecars
+  category: network
+  description: Broadcasts the generated blob sidecars to the gossip network alongside
+    the newly proposed beacon block.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: FallbackToLocalPayload
+  category: exec
+  description: Instructs the local execution engine to assemble a payload when the
+    builder network fails or times out.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ComputeAggregatorSelectionProof
+  category: validator
+  description: Computes the VRF-based proof to determine if the validator is selected
+    to aggregate attestations for the current slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: DecreasePeerScore
+  category: peer
+  description: Reduces the reputation score of a peer due to invalid or malformed
+    gossip messages, which can lead to disconnection if the score falls below a threshold.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: InitializeAnchorState
+  category: state
+  description: Reconstructs and initializes the node's anchor state during weak subjectivity
+    checkpoint sync, acting as the foundation for the fork choice store.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: DisconnectPeer
+  category: peer
+  description: Severs the network connection with a peer, and potentially bans them,
+    if their score has fallen below the penalty threshold or they have repeatedly
+    sent malformed data.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: RequestBuilderBid
+  category: exec
+  description: Queries the builder API or MEV relay to fetch the most profitable execution
+    payload bid for the upcoming block.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SkipEmptyAggregate
+  category: validator
+  description: Aborts the aggregate and proof publishing process if the aggregator
+    validator failed to collect any unaggregated attestations to bundle.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PublishAggregateAndProof
+  category: network
+  description: Broadcasts the locally computed AggregateAndProof message to the global
+    gossip network on the designated topic.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SendForkchoiceUpdated
+  category: exec
+  description: Sends the updated head, safe, and finalized block hashes to the Execution
+    Engine to maintain execution-consensus synchronization.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SendNewPayloadV3WithBlobs
+  category: exec
+  description: Submits an execution payload alongside its expected blob versioned
+    hashes to the execution layer engine for validation.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BanPeer
+  category: peer
+  description: Permanently severs connection with a peer and adds them to a denylist
+    for severe protocol violations, distinguishing it from a temporary disconnect.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BroadcastAttestation
+  category: network
+  description: Publishes a fully constructed, BLS-signed individual unaggregated attestation
+    to the validator's currently assigned gossip subnet.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AttachBlobSidecars
+  category: block
+  description: Bundles locally generated or received blob sidecars with their corresponding
+    beacon block in memory prior to full block verification or broadcast.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: InitiatePayloadBuild
+  category: exec
+  description: Triggers the execution engine to begin constructing a new execution
+    payload via engine_forkchoiceUpdated by supplying PayloadAttributes for an upcoming
+    proposal.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: UpdateHead
+  category: fork
+  description: Re-evaluates the LMD-GHOST fork choice rule to determine the new canonical
+    head after applying a valid block or new attestations.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SubmitBlindedBlock
+  category: exec
+  description: Sends a BLS-signed blinded beacon block to the external builder API
+    to request the corresponding full execution payload.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PoolUnaggregatedAttestation
+  category: state
+  description: Caches a valid, unaggregated attestation in the naive aggregation pool
+    so it can be combined into an aggregate later in the slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: RetrieveExecutionPayload
+  category: exec
+  description: Calls engine_getPayload on the execution layer to fetch the fully constructed
+    execution payload for beacon block inclusion.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ClearOptimisticStatus
+  category: exec
+  description: Removes the optimistic sync flag from the node's state once the execution
+    engine has successfully verified all previously optimistic blocks.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: FetchAttesterDuties
+  category: validator
+  description: Requests attestation duties from the beacon node API for the validator's
+    active indices, enabling them to vote on the head of the chain.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: UpdatePayloadStatus
+  category: exec
+  description: Updates the cached validation status of an execution payload once the
+    execution engine finishes asynchronous validation.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: RequestBlocksByRange
+  category: network
+  description: Sends a BeaconBlocksByRange RPC request to peers to fetch a contiguous
+    batch of blocks during synchronization.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: RequestBlobSidecarsByRange
+  category: network
+  description: Dispatches an RPC request to peers to fetch historical blob sidecars
+    during Deneb bulk sync or backfill.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: MarkBlockAsOptimistic
+  category: exec
+  description: Flags a newly imported block as optimistically verified in the fork
+    choice store until the execution layer fully validates its embedded payload asynchronously.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: HaltNodeOnCriticalError
+  category: state
+  description: Gracefully shuts down the beacon node process when an unrecoverable
+    database corruption or fatal execution layer synchronization error occurs.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ApplyBlockStateTransition
+  category: state
+  description: Executes the core consensus state transition function for a beacon
+    block, sequentially applying deposits, slashings, attestations, and sync aggregates
+    to the state.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SignBeaconBlock
+  category: validator
+  description: Cryptographically signs a newly constructed beacon block proposal using
+    the validator's private key.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SignAttestation
+  category: validator
+  description: Cryptographically signs a consensus attestation using the validator's
+    local or remote BLS key.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: RequestNextBlockBatch
+  category: network
+  description: Dispatches an RPC request to a selected sync peer to fetch the next
+    sequential batch of blocks during range sync.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: InitiateHistoricalSync
+  category: state
+  description: Starts the background process of fetching historical blocks and states
+    backwards from the weak subjectivity checkpoint down to genesis.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: RequestAttestationData
+  category: validator
+  description: Queries the beacon node API to retrieve the necessary data to construct
+    an unaggregated attestation.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ProduceSyncCommitteeContribution
+  category: validator
+  description: Computes and signs a sync committee contribution containing aggregated
+    sync committee messages for a given subnet to be broadcasted.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: UpdateSyncTarget
+  category: network
+  description: Modifies the current target slot and block root for an ongoing bulk
+    sync operation when a new valid justified or finalized checkpoint is discovered.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ProcessPeerStatus
+  category: network
+  description: Processes an incoming Status message from a peer, updating the local
+    peer manager's record of the peer's head and finalized checkpoints.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: DownloadCheckpointState
+  category: network
+  description: Initiates an HTTP request to the configured weak subjectivity trusted
+    node to fetch the finalized beacon state during bootstrap.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: UpdateOptimisticSyncState
+  category: exec
+  description: Recalculates and updates the global optimistic sync flag based on the
+    latest payload validation status from the execution engine.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: UpdateNodeSyncState
+  category: mode
+  description: Updates the node's internal synchronization state machine (e.g., IN_SYNC,
+    OPTIMISTIC_SYNC, SYNCING) based on recent fork choice updates and network conditions.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ScheduleBlockProduction
+  category: validator
+  description: Asynchronously schedules a timer task for the local validator to begin
+    constructing and proposing a block at the designated slot time.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ProcessLightClientUpdate
+  category: network
+  description: Validates and integrates an incoming Altair light client update message
+    into the node's local light client store.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: RecordNodeMetrics
+  category: other
+  description: Records and exports internal node state indicators, sync performance,
+    and hardware metrics out to the configured Prometheus endpoint.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null

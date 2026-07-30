@@ -1,0 +1,6397 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests (blocks, blobs
+    post-Deneb, data columns post-PeerDAS), validates batches (BLS, state transition,
+    consensus), applies them to advance fork-choice, and loops until the local head
+    reaches the network target slot. Then switches to regular_sync.
+  mode: batch_pipeline
+  initial_state: initial_sync.anchor_load
+  states:
+  - id: initial_sync.anchor_load
+    label: Loading anchor state and block from checkpoint sync URL, database, or provided
+      anchor
+    category: state
+    transitions:
+    - guard: IsWeakSubjectivityCheckpointConfigured
+      actions:
+      - FetchWeakSubjectivity
+      next_state: initial_sync.peer_discovery
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 127
+        - 143
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsFinalizedCheckpointLoaded
+      actions:
+      - LoadStateAndBlocksFromCheckpoint
+      - LoadAndPersistValidatorKeys
+      - PersistGenesisBlockAndState
+      next_state: initial_sync.peer_discovery
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 155
+        - 231
+      method_calls:
+      - name: load_and_persist_state_keys
+        normalized_method: LoadAndPersistValidatorKeys
+        evidence:
+          file: pubkey_cache/src/lib.rs
+          function: load_and_persist_state_keys
+          lines:
+          - 103
+          - 131
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsFinalizedCheckpointPresent
+      actions:
+      - PersistGenesisBlockAndState
+      next_state: initial_sync.peer_discovery
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 195
+        - 231
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.peer_discovery
+    label: Waiting for peers to join and selecting a sync chain by finalized checkpoint
+    category: peer
+    transitions:
+    - guard: IsNoPeersAvailable
+      actions:
+      - LogInsufficientSyncedPeers
+      next_state: initial_sync.peer_discovery
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_chain_to_sync
+        lines:
+        - 1085
+        - 1100
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsChainToSyncSelected
+      actions:
+      - FindPeersToSync
+      - FilterBusyPeersFromSyncCandidates
+      next_state: initial_sync.batch_build
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_peers_to_sync
+        lines:
+        - 1053
+        - 1072
+      method_calls:
+      - name: find_chain_to_sync
+        normalized_method: FindPeersToSync
+        evidence:
+          file: p2p/src/sync_manager.rs
+          function: find_chain_to_sync
+          lines:
+          - 1074
+          - 1100
+      - name: chain_peers_shuffled
+        normalized_method: FilterBusyPeersFromSyncCandidates
+        evidence:
+          file: p2p/src/sync_manager.rs
+          function: find_peers_to_sync
+          lines:
+          - 1053
+          - 1072
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsChainPeerPoolEmpty
+      actions:
+      - ReturnFalseForNoBlocksToRequest
+      next_state: initial_sync.peer_discovery
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 505
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.batch_build
+    label: 'Building forward sync batches: computing sync start slot, handling redownloads,
+      creating block/blob/column batch requests'
+    category: mode
+    transitions:
+    - guard: IsNoPeersAvailable
+      actions:
+      - ReturnFalseForNoBlocksToRequest
+      next_state: initial_sync.peer_discovery
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 505
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: PeerHeadBehindOurHead
+      actions:
+      - ReturnFalseForNoBlocksToRequest
+      next_state: initial_sync.peer_discovery
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 506
+        - 520
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsHeadSlotLagBeyondSyncTolerance
+      actions:
+      - ReturnFalseForNoBlocksToRequest
+      next_state: initial_sync.peer_discovery
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 586
+        - 590
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsColumnDaBoundaryNotReached
+      actions:
+      - ReturnFalseForNoBlocksToRequest
+      next_state: initial_sync.peer_discovery
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 575
+        - 584
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsColumnDaBoundaryNotReached
+      actions:
+      - MapPeerCustodyColumns
+      - SendColumnsRequest
+      next_state: initial_sync.range_request
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 640
+        - 700
+      method_calls:
+      - name: map_peer_custody_columns
+        normalized_method: MapPeerCustodyColumns
+        evidence:
+          file: p2p/src/sync_manager.rs
+          function: build_forward_sync_batches
+          lines:
+          - 640
+          - 675
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsForkDenebOrLater
+      actions:
+      - SendBlobsRequest
+      next_state: initial_sync.range_request
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 680
+        - 700
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: HasEmptyTodo
+      actions:
+      - SendBlocksByRangeRequest
+      next_state: initial_sync.range_request
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 700
+        - 757
+      method_calls:
+      - name: request_blocks_by_range
+        normalized_method: SendBlocksByRangeRequest
+        evidence:
+          file: p2p/src/network.rs
+          function: request_blocks_by_range
+          lines:
+          - 2324
+          - 2339
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.stall_recovery
+    label: 'Head not progressing: sequential redownloads tracked, re-download from
+      finalized or backtracked head slot'
+    category: mode
+    transitions:
+    - guard: IsRetryAttemptsExhausted
+      actions:
+      - RestartFailedBackFillSync
+      next_state: initial_sync.anchor_load
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 540
+        - 548
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsBatchRetryBackoffPending
+      actions:
+      - RetryWithBackoff
+      next_state: initial_sync.batch_build
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 549
+        - 556
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsBatchRetryPending
+      actions:
+      - RetryWithBackoff
+      next_state: initial_sync.batch_build
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 557
+        - 575
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.range_request
+    label: Sending BeaconBlocksByRange / BlobSidecarsByRange / DataColumnSidecarsByRange
+      RPC requests to peers
+    category: network
+    transitions:
+    - guard: IsRangeRequestTimedOut
+      actions:
+      - AbortRpcRequest
+      next_state: initial_sync.batch_download_failed
+      evidence:
+        file: p2p/src/range_and_root_requests.rs
+        function: busy_range_peers
+        lines:
+        - 45
+        - 50
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsRpcErrorSyncRequest
+      actions:
+      - SendToSyncRpcError
+      next_state: initial_sync.batch_download_failed
+      evidence:
+        file: p2p/src/network.rs
+        function: request_blocks_by_range
+        lines:
+        - 2324
+        - 2339
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsChainSegmentEmpty
+      actions:
+      - ThrowBatchErrorFromProcessChainSegment
+      next_state: initial_sync.batch_download_failed
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsBatchDownloadFailed
+      actions:
+      - RecordBatchDownloadFailure
+      next_state: initial_sync.batch_download_failed
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsColumnDaBoundaryNotReached
+      actions:
+      - SendBlocksByRangeRequest
+      next_state: initial_sync.range_request
+      evidence:
+        file: p2p/src/network.rs
+        function: request_blocks_by_range
+        lines:
+        - 2324
+        - 2339
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.batch_download_failed
+    label: 'Batch download failed: error recorded, peer scoring evaluated'
+    category: error
+    transitions:
+    - guard: IsRequestRetryWithinMaxAttempts
+      actions:
+      - RetryWithBackoff
+      next_state: initial_sync.batch_build
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsRetryAttemptsExhausted
+      actions:
+      - ReportPeerOnBatchError
+      next_state: initial_sync.peer_discovery
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsPeerBanned
+      actions:
+      - SendGoodbyeAndDisconnect
+      next_state: initial_sync.peer_discovery
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsInvalidBlock
+      actions:
+      - ReportPeerOnBatchError
+      next_state: initial_sync.peer_discovery
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.batch_validate
+    label: 'Validating batch: BLS signature verification, state transition, chain
+      segment consistency'
+    category: validation
+    transitions:
+    - guard: IsInvalidBlock
+      actions:
+      - SetBadBlock
+      - RejectBlock
+      next_state: initial_sync.batch_validation_failed
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsProposerSignatureValid
+      actions:
+      - VerifyBlockStateRoot
+      - VerifyBlockSignatures
+      next_state: initial_sync.batch_import
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsCacheLockTimeout
+      actions:
+      - WarnCacheLockTimeout
+      next_state: initial_sync.batch_validate
+      evidence:
+        file: fork_choice_control/src/state_at_slot_cache.rs
+        function: try_lock_cache
+        lines:
+        - 101
+        - 111
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsStateMapLockTimeout
+      actions:
+      - WarnCacheLockTimeout
+      next_state: initial_sync.batch_validate
+      evidence:
+        file: state_cache/src/state_cache.rs
+        function: try_lock_map
+        lines:
+        - 295
+        - 314
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsStateEntryLockTimeout
+      actions:
+      - WarnCacheLockTimeout
+      next_state: initial_sync.batch_validate
+      evidence:
+        file: fork_choice_control/src/state_at_slot_cache.rs
+        function: try_lock_state_entry
+        lines:
+        - 113
+        - 127
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsStateRootMismatch
+      actions:
+      - RejectBlock
+      next_state: initial_sync.batch_validation_failed
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsBatchProcessingFailed
+      actions:
+      - ThrowBatchErrorFromProcessChainSegment
+      next_state: initial_sync.batch_validation_failed
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.batch_validation_failed
+    label: 'Batch validation failed: invalid block detected, peer penalized'
+    category: error
+    transitions:
+    - guard: IsBatchDownloadFailedWithRetry
+      actions:
+      - ScoreValidationError
+      - ReportPeerFaultyChain
+      next_state: initial_sync.peer_discovery
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsInvalidBlockWithMissingParent
+      actions:
+      - HandleUnknownParentBlock
+      - CreateNewParentBlockLookup
+      next_state: initial_sync.parent_lookup
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsFailedBlockImportException
+      actions:
+      - RecordFailedProcessingAttempt
+      next_state: initial_sync.batch_build
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsBatchValidationRetryable
+      actions:
+      - IncrementBatchRetryCountAndSetRetryAfter
+      next_state: initial_sync.batch_build
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.parent_lookup
+    label: 'Parent block unknown: initiating single block lookup for missing parent'
+    category: block
+    transitions:
+    - guard: IsParentLookupExisting
+      actions:
+      - DropLookupAndChildren
+      next_state: initial_sync.peer_discovery
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsParentBlockUnknown
+      actions:
+      - SearchUnknownBlockByRoot
+      - HandleUnknownParentBlockSearch
+      next_state: initial_sync.range_request
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsParentBlockInChainForAncestorSearch
+      actions:
+      - ComputeParentChains
+      next_state: initial_sync.batch_import
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsLookupAwaitingParent
+      actions:
+      - DelayBlockUntilParent
+      next_state: initial_sync.parent_lookup
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.batch_import
+    label: 'Importing validated batch: applying blocks to fork-choice store, advancing
+      chain state'
+    category: block
+    transitions:
+    - guard: IsExecutionEnabled
+      actions:
+      - NotifyNewPayload
+      next_state: initial_sync.exec_validation
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsExecutionPayloadPreMerge
+      actions:
+      - ApplyBlock
+      next_state: initial_sync.head_update
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsBlockImportSuccessful
+      actions:
+      - ApplyBlock
+      next_state: initial_sync.head_update
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.exec_validation
+    label: Execution layer payload validation via Engine API
+    category: exec
+    transitions:
+    - guard: IsExecutionPayloadValid
+      actions:
+      - NotifyExecutionLayerValidPayload
+      - ApplyBlock
+      next_state: initial_sync.head_update
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsExecutionPayloadInvalid
+      actions:
+      - HandleInvalidExecutionError
+      - RejectBlockWithExecutionPayloadError
+      next_state: initial_sync.batch_validation_failed
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsExecutionLayerSyncing
+      actions:
+      - DeterminePayloadVerificationStatus
+      next_state: initial_sync.optimistic_import
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.optimistic_import
+    label: 'Optimistic import: batch applied without full EL validation, marked as
+      optimistic'
+    category: exec
+    transitions:
+    - guard: IsOptimisticBlock
+      actions:
+      - ApplyBlock
+      next_state: initial_sync.head_update
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsInvalidAncestorOfValidPayload
+      actions:
+      - HandleInvalidExecutionError
+      next_state: initial_sync.batch_validation_failed
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.head_update
+    label: 'Updating fork-choice head: finding new chain head, detecting reorgs, updating
+      checkpoints'
+    category: fork
+    transitions:
+    - guard: IsNotNewHead
+      actions:
+      - UpdateForkChoiceForImportedBlock
+      next_state: initial_sync.epoch_check
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsReorgDetected
+      actions:
+      - DetectReorg
+      - LogReorgEvent
+      - SendChainReorgEvent
+      next_state: initial_sync.epoch_check
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - reorg_during_sync
+      transition_type: normal
+    - guard: IsForkChoiceHeadNil
+      actions:
+      - FindNewChainHead
+      next_state: initial_sync.epoch_check
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: head
+        lines:
+        - 639
+        - 690
+      method_calls: []
+      scenario_ids:
+      - reorg_during_sync
+      transition_type: normal
+    - guard: IsSegmentViable
+      actions:
+      - FindNewChainHead
+      next_state: initial_sync.epoch_check
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: is_segment_viable
+        lines:
+        - 803
+        - 807
+      method_calls:
+      - name: is_segment_viable
+        normalized_method: IsSegmentViable
+        evidence:
+          file: fork_choice_store/src/store.rs
+          function: is_segment_viable
+          lines:
+          - 803
+          - 807
+      scenario_ids:
+      - reorg_during_sync
+      transition_type: normal
+    - guard: HasNoViableSegments
+      actions:
+      - FindNewChainHead
+      next_state: initial_sync.epoch_check
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: head
+        lines:
+        - 639
+        - 690
+      method_calls: []
+      scenario_ids:
+      - reorg_during_sync
+      transition_type: normal
+    - guard: IsHeadOrStorePoisoned
+      actions:
+      - FindNewChainHead
+      next_state: initial_sync.epoch_check
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: head
+        lines:
+        - 639
+        - 690
+      method_calls: []
+      scenario_ids:
+      - reorg_during_sync
+      transition_type: error
+    - guard: IsChainReorgNewHeadValid
+      actions:
+      - UpdateForkChoiceForImportedBlock
+      - UpdateCheckpoints
+      next_state: initial_sync.epoch_check
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - reorg_during_sync
+      transition_type: normal
+  - id: initial_sync.epoch_check
+    label: Checking if epoch boundary was crossed during batch import
+    category: boundary
+    transitions:
+    - guard: IsEpochBoundarySlot
+      actions:
+      - AdvanceChainEpoch
+      - UpdateSyncCommitteeCache
+      next_state: initial_sync.sync_progress_check
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsEpochNotAdvanced
+      actions:
+      - UpdateHead
+      next_state: initial_sync.sync_progress_check
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.sync_progress_check
+    label: 'Checking sync progress: comparing local head to remote head, evaluating
+      stall conditions'
+    category: sync
+    transitions:
+    - guard: IsHeadSlotLagBeyondSyncTolerance
+      actions:
+      - BuildForwardSyncBatches
+      next_state: initial_sync.batch_build
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 757
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsForwardSynced
+      actions:
+      - SetForwardSynced
+      next_state: initial_sync.synced
+      evidence:
+        file: fork_choice_control/src/queries.rs
+        function: is_forward_synced
+        lines:
+        - 287
+        - 289
+      method_calls:
+      - name: is_forward_synced
+        normalized_method: IsForwardSynced
+        evidence:
+          file: fork_choice_control/src/queries.rs
+          function: is_forward_synced
+          lines:
+          - 287
+          - 289
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsHeadSlotBeyondHighestFinalizedSlot
+      actions:
+      - SetForwardSynced
+      next_state: initial_sync.synced
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.synced
+    label: 'Forward sync complete: subscribed to core topics, transitioning to backfill
+      / regular sync'
+    category: mode
+    transitions:
+    - guard: WasNotBackSyncedNowSynced
+      actions:
+      - SetBackSynced
+      - MarkInitialSynced
+      next_state: initial_sync.backfill_start
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_back_synced
+        lines:
+        - 1365
+        - 1377
+      method_calls:
+      - name: set_back_synced
+        normalized_method: SetBackSynced
+        evidence:
+          file: p2p/src/block_sync_service.rs
+          function: set_back_synced
+          lines:
+          - 1365
+          - 1377
+      scenario_ids: []
+      transition_type: normal
+    - guard: WasForwardSyncedNowUnsynced
+      actions:
+      - SetForwardSynced
+      - StopForwardSyncAndFetchers
+      - PurgeOutdatedChains
+      next_state: initial_sync.peer_discovery
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+      method_calls:
+      - name: set_forward_synced
+        normalized_method: SetForwardSynced
+        evidence:
+          file: p2p/src/block_sync_service.rs
+          function: set_forward_synced
+          lines:
+          - 1379
+          - 1419
+      - name: cache_clear
+        normalized_method: PurgeOutdatedChains
+        evidence:
+          file: p2p/src/sync_manager.rs
+          function: cache_clear
+          lines:
+          - 1332
+          - 1336
+      scenario_ids: []
+      transition_type: error
+    - guard: IsForwardSyncedForSubscriptions
+      actions:
+      - UnsubscribePeerConnectAndSyncChanges
+      next_state: initial_sync.backfill_start
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsHeadSlotBeyondHighestFinalizedSlot
+      actions:
+      - SetForwardSynced
+      - UnsubscribePeerConnectAndSyncChanges
+      next_state: initial_sync.regular_sync
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.backfill_start
+    label: 'Starting backfill sync: downloading historical blocks and data columns
+      backward from anchor'
+    category: mode
+    transitions:
+    - guard: IsBackfillNotEnabled
+      actions:
+      - MarkBackfillComplete
+      next_state: initial_sync.regular_sync
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsGenesisSync
+      actions:
+      - MarkBackfillComplete
+      next_state: initial_sync.regular_sync
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsCustodyBackfillSyncNotStarted
+      actions:
+      - RequestCustodyGroupBackfill
+      - SetBackSynced
+      next_state: initial_sync.regular_sync
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: request_custody_group_backfill
+        lines:
+        - 1014
+        - 1071
+      method_calls:
+      - name: request_custody_group_backfill
+        normalized_method: RequestCustodyGroupBackfill
+        evidence:
+          file: p2p/src/block_sync_service.rs
+          function: request_custody_group_backfill
+          lines:
+          - 1014
+          - 1071
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsBackSyncDefaultMode
+      actions:
+      - WaitForInitialSync
+      next_state: initial_sync.regular_sync
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsCustodyBackFillStatePending
+      actions:
+      - RestartFailedCustodyBackFillSync
+      next_state: initial_sync.regular_sync
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsBackFillStateFailed
+      actions:
+      - RestartFailedBackFillSync
+      next_state: initial_sync.regular_sync
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: WasNotBackSyncedNowSynced
+      actions:
+      - SetBackSynced
+      next_state: initial_sync.regular_sync
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_back_synced
+        lines:
+        - 1365
+        - 1377
+      method_calls:
+      - name: set_back_synced
+        normalized_method: SetBackSynced
+        evidence:
+          file: p2p/src/block_sync_service.rs
+          function: set_back_synced
+          lines:
+          - 1365
+          - 1377
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.regular_sync
+    label: 'Regular sync mode: gossip-based block processing, head following, attestation
+      duties'
+    category: mode
+    transitions:
+    - guard: IsHeadSlotLagBeyondSyncTolerance
+      actions:
+      - BuildForwardSyncBatches
+      next_state: initial_sync.batch_build
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsShouldReSync
+      actions:
+      - RunResyncCheckPeriodically
+      next_state: initial_sync.peer_discovery
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: WasForwardSyncedNowUnsynced
+      actions:
+      - SetForwardSynced
+      - StopForwardSyncAndFetchers
+      next_state: initial_sync.peer_discovery
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1419
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+- id: regular_sync
+  name: Regular Sync
+  description: Maintains chain head via GossipSub. Subscribes to beacon_block, beacon_attestation,
+    beacon_aggregate_and_proof, etc. Validates received blocks and blob sidecars,
+    imports them, updates fork-choice, detects reorgs, and notifies the execution
+    layer. Handles missing parents, missing blobs, and late/early slots by delaying.
+    Falls back to block-by-root requests for unknown parents. Requests missing blobs
+    from execution engine when forward synced.
+  mode: continuous_gossip
+  initial_state: regular_sync.gossip_message_received
+  states:
+  - id: regular_sync.gossip_message_received
+    label: Gossip message received
+    category: start
+    transitions:
+    - guard: IsBlockOriginGossip
+      actions:
+      - ValidateBlockForGossip
+      next_state: regular_sync.block_validating
+      evidence:
+        file: fork_choice_control/src/tasks.rs
+        function: run
+        lines:
+        - 162
+        - 186
+      method_calls:
+      - name: validate_block_for_gossip
+        normalized_method: ValidateBlockForGossip
+        evidence:
+          file: fork_choice_control/src/block_processor.rs
+          function: validate_block_for_gossip
+          lines:
+          - 169
+          - 197
+      scenario_ids:
+      - block-gossip
+      transition_type: normal
+    - guard: IsForkDenebOrLater
+      actions:
+      - ValidateBlockForGossip
+      next_state: regular_sync.blob_sidecar_validating
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: run
+        lines:
+        - 264
+        - 613
+      method_calls: []
+      scenario_ids:
+      - blob-gossip-post-deneb
+      transition_type: boundary
+    - guard: IsAttestationPhase0
+      actions:
+      - ValidateOnAttestation
+      next_state: regular_sync.attestation_buffering
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - attestation-gossip
+      transition_type: normal
+  - id: regular_sync.block_validating
+    label: Block validating for gossip
+    category: processing
+    transitions:
+    - guard: IsProposerSignatureValid
+      actions: []
+      next_state: regular_sync.block_viable_check
+      evidence:
+        file: fork_choice_control/src/block_processor.rs
+        function: validate_block_for_gossip
+        lines:
+        - 169
+        - 197
+      method_calls: []
+      scenario_ids:
+      - block-valid
+      transition_type: normal
+    - guard: BlockAlreadyKnown
+      actions:
+      - IgnoreGossipBlock
+      next_state: regular_sync.block_ignored
+      evidence:
+        file: fork_choice_control/src/tasks.rs
+        function: run
+        lines:
+        - 162
+        - 186
+      method_calls: []
+      scenario_ids:
+      - block-duplicate
+      transition_type: normal
+    - guard: IsParentBlockUnknown
+      actions:
+      - HandleUnknownParentBlock
+      - DelayBlockUntilParent
+      next_state: regular_sync.block_delayed_until_parent
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: delay_block_until_parent
+        lines:
+        - 2641
+        - 2650
+      method_calls: []
+      scenario_ids:
+      - block-missing-parent
+      transition_type: normal
+    - guard: IsSlotBeyondMaxAllowed
+      actions:
+      - DelayBlockUntilSlot
+      next_state: regular_sync.block_delayed_until_slot
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - block-future-slot
+      transition_type: time
+    - guard: IsBatchBlobsNeeded
+      actions:
+      - DelayBlockUntilBlobs
+      next_state: regular_sync.block_delayed_until_blobs
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_block
+        lines:
+        - 601
+        - 953
+      method_calls: []
+      scenario_ids:
+      - block-missing-blobs
+      transition_type: normal
+    - guard: IsDenebBeaconBlockInvalid
+      actions:
+      - RejectBlock
+      next_state: regular_sync.block_rejected
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: reject_block
+        lines:
+        - 2400
+        - 2434
+      method_calls: []
+      scenario_ids:
+      - block-invalid
+      transition_type: error
+  - id: regular_sync.block_viable_check
+    label: Block viability check in fork-choice
+    category: processing
+    transitions:
+    - guard: IsBlockViable
+      actions: []
+      next_state: regular_sync.block_importing
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: is_block_viable
+        lines:
+        - 811
+        - 848
+      method_calls: []
+      scenario_ids:
+      - block-viable
+      transition_type: normal
+    - guard: IsCorrectJustifiedForBlockViable
+      actions:
+      - RejectBlock
+      next_state: regular_sync.block_rejected
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: is_block_viable
+        lines:
+        - 811
+        - 848
+      method_calls: []
+      scenario_ids:
+      - block-not-viable
+      transition_type: error
+  - id: regular_sync.block_importing
+    label: Block importing to fork-choice store
+    category: processing
+    transitions:
+    - guard: IsBlockImportSuccessful
+      actions:
+      - ApplyBlock
+      next_state: regular_sync.reorg_checking
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: accept_block
+        lines:
+        - 2068
+        - 2398
+      method_calls: []
+      scenario_ids:
+      - block-import-success
+      transition_type: normal
+    - guard: IsInvalidBlock
+      actions:
+      - RejectBlock
+      next_state: regular_sync.block_rejected
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: reject_block
+        lines:
+        - 2400
+        - 2434
+      method_calls: []
+      scenario_ids:
+      - block-import-fail
+      transition_type: error
+  - id: regular_sync.reorg_checking
+    label: Checking for chain reorg after apply_block
+    category: processing
+    transitions:
+    - guard: IsReorgDetected
+      actions:
+      - SendChainReorgEvent
+      - DetectReorg
+      next_state: regular_sync.head_updating
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: apply_block
+        lines:
+        - 2375
+        - 2501
+      method_calls: []
+      scenario_ids:
+      - reorg-detected
+      - reorg_during_sync
+      transition_type: normal
+    - guard: IsNotNewHead
+      actions: []
+      next_state: regular_sync.epoch_boundary_check
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: apply_block
+        lines:
+        - 2375
+        - 2501
+      method_calls: []
+      scenario_ids:
+      - alternate-chain-extended
+      - reorg_during_sync
+      transition_type: normal
+    - guard: IsChainReorgNewHeadValid
+      actions:
+      - SendChainReorgEvent
+      next_state: regular_sync.head_updating
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: apply_block
+        lines:
+        - 2375
+        - 2501
+      method_calls: []
+      scenario_ids:
+      - canonical-chain-extended
+      - reorg_during_sync
+      transition_type: normal
+  - id: regular_sync.head_updating
+    label: Updating fork-choice head
+    category: processing
+    transitions:
+    - guard: IsHeadBlockTimely
+      actions:
+      - UpdateHead
+      - ComputeProposerBoostScore
+      next_state: regular_sync.epoch_boundary_check
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: head
+        lines:
+        - 639
+        - 690
+      method_calls: []
+      scenario_ids:
+      - proposer-boost
+      transition_type: boundary
+    - guard: IsNotNewHead
+      actions:
+      - UpdateHead
+      next_state: regular_sync.epoch_boundary_check
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: head
+        lines:
+        - 639
+        - 690
+      method_calls: []
+      scenario_ids:
+      - head-update-no-boost
+      - reorg_during_sync
+      transition_type: normal
+    - guard: IsHeadOrStorePoisoned
+      actions:
+      - LogFailedBlockImport
+      next_state: regular_sync.gossip_message_received
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: head
+        lines:
+        - 639
+        - 690
+      method_calls: []
+      scenario_ids:
+      - store-poisoned
+      transition_type: error
+  - id: regular_sync.epoch_boundary_check
+    label: Epoch boundary check and state cache pruning
+    category: processing
+    transitions:
+    - guard: IsEpochBoundarySlot
+      actions:
+      - PruneStateCache
+      - AdvanceChainEpoch
+      next_state: regular_sync.execution_layer_notify
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: accept_block
+        lines:
+        - 2068
+        - 2398
+      method_calls: []
+      scenario_ids:
+      - epoch-boundary
+      - reorg_during_sync
+      transition_type: boundary
+    - guard: IsEpochNotAdvanced
+      actions: []
+      next_state: regular_sync.execution_layer_notify
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: accept_block
+        lines:
+        - 2068
+        - 2398
+      method_calls: []
+      scenario_ids:
+      - no-epoch-boundary
+      transition_type: normal
+  - id: regular_sync.execution_layer_notify
+    label: Notifying execution layer
+    category: processing
+    transitions:
+    - guard: IsExecutionEnabled
+      actions:
+      - SendForkchoiceUpdateWithExecution
+      - NotifyNewPayload
+      next_state: regular_sync.fork_choice_update_notified
+      evidence:
+        file: fork_choice_control/src/controller.rs
+        function: on_notified_fork_choice_update
+        lines:
+        - 384
+        - 390
+      method_calls: []
+      scenario_ids:
+      - el-notify
+      transition_type: normal
+    - guard: IsExecutionPayloadPreMerge
+      actions: []
+      next_state: regular_sync.data_column_reconstructing
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - pre-merge-no-el
+      transition_type: normal
+  - id: regular_sync.fork_choice_update_notified
+    label: Fork-choice update notification received
+    category: processing
+    transitions:
+    - guard: IsExecutionPayloadInvalid
+      actions:
+      - HandleInvalidExecutionError
+      - ProcessInvalidExecutionPayload
+      next_state: regular_sync.gossip_message_received
+      evidence:
+        file: fork_choice_control/src/controller.rs
+        function: on_notified_fork_choice_update
+        lines:
+        - 384
+        - 390
+      method_calls: []
+      scenario_ids:
+      - el-invalid-payload
+      transition_type: error
+    - guard: IsExecutionPayloadValid
+      actions:
+      - NotifyExecutionLayerValidPayload
+      next_state: regular_sync.data_column_reconstructing
+      evidence:
+        file: fork_choice_control/src/controller.rs
+        function: on_notified_fork_choice_update
+        lines:
+        - 384
+        - 390
+      method_calls: []
+      scenario_ids:
+      - el-valid-payload
+      transition_type: normal
+    - guard: IsExecutionLayerSyncing
+      actions: []
+      next_state: regular_sync.gossip_message_received
+      evidence:
+        file: fork_choice_control/src/controller.rs
+        function: on_notified_fork_choice_update
+        lines:
+        - 384
+        - 390
+      method_calls: []
+      scenario_ids:
+      - el-syncing-status
+      transition_type: error
+  - id: regular_sync.data_column_reconstructing
+    label: Data column reconstruction after block
+    category: processing
+    transitions:
+    - guard: IsSupernodeCustody
+      actions:
+      - SpawnDataColumnSidecarReconstruction
+      - ProcessGossipDataColumnsForPublish
+      next_state: regular_sync.block_published_gossip
+      evidence:
+        file: fork_choice_control/src/helpers.rs
+        function: on_block_with_reconstructing_data_columns
+        lines:
+        - 415
+        - 437
+      method_calls: []
+      scenario_ids:
+      - data-column-reconstruct
+      transition_type: normal
+    - guard: IsBatchColumnsNeeded
+      actions:
+      - OnValidBlockWithReconstructingDataColumns
+      next_state: regular_sync.block_published_gossip
+      evidence:
+        file: fork_choice_control/src/helpers.rs
+        function: on_block_with_reconstructing_data_columns
+        lines:
+        - 415
+        - 437
+      method_calls: []
+      scenario_ids:
+      - no-reconstruction
+      transition_type: normal
+  - id: regular_sync.block_published_gossip
+    label: Block propagated to gossip
+    category: end
+    transitions:
+    - guard: IsForwardSynced
+      actions:
+      - EmitBlockGossipEvent
+      next_state: regular_sync.gossip_message_received
+      evidence:
+        file: p2p/src/network.rs
+        function: run
+        lines:
+        - 284
+        - 606
+      method_calls: []
+      scenario_ids:
+      - block-propagated
+      transition_type: normal
+  - id: regular_sync.block_ignored
+    label: Block ignored
+    category: error
+    transitions:
+    - guard: IsBlockOriginGossip
+      actions:
+      - PropagateValidationResultIgnore
+      next_state: regular_sync.gossip_message_received
+      evidence:
+        file: fork_choice_control/src/tasks.rs
+        function: run
+        lines:
+        - 162
+        - 186
+      method_calls: []
+      scenario_ids:
+      - block-ignored
+      transition_type: normal
+  - id: regular_sync.block_rejected
+    label: Block rejected with origin-based handling
+    category: error
+    transitions:
+    - guard: IsBlockOriginGossip
+      actions:
+      - PropagateValidationResultReject
+      - GossipPenalizePeer
+      - RegisterRejectedBlock
+      next_state: regular_sync.gossip_message_received
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: reject_block
+        lines:
+        - 2400
+        - 2434
+      method_calls: []
+      scenario_ids:
+      - block-rejected-gossip
+      transition_type: error
+    - guard: IsBlockInputNotGossipOrigin
+      actions:
+      - RegisterRejectedBlock
+      next_state: regular_sync.gossip_message_received
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: register_rejected_block
+        lines:
+        - 3768
+        - 3770
+      method_calls: []
+      scenario_ids:
+      - block-rejected-api
+      transition_type: error
+    - guard: IsBlockOriginOwn
+      actions:
+      - RegisterRejectedBlock
+      next_state: regular_sync.gossip_message_received
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: reject_block
+        lines:
+        - 2400
+        - 2434
+      method_calls: []
+      scenario_ids:
+      - block-rejected-own
+      transition_type: error
+  - id: regular_sync.block_delayed_until_parent
+    label: Block delayed until parent available
+    category: pending
+    transitions:
+    - guard: IsBlockParentAvailable
+      actions:
+      - HandleUnknownParentBlockSearch
+      next_state: regular_sync.block_validating
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: delay_block_until_parent
+        lines:
+        - 2641
+        - 2650
+      method_calls: []
+      scenario_ids:
+      - parent-found
+      transition_type: normal
+    - guard: IsLookupAwaitingParent
+      actions:
+      - CreateNewParentBlockLookup
+      - SendBlockNeededRequest
+      next_state: regular_sync.parent_block_requesting
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_block
+        lines:
+        - 601
+        - 953
+      method_calls: []
+      scenario_ids:
+      - parent-lookup-started
+      transition_type: normal
+  - id: regular_sync.parent_block_requesting
+    label: Requesting parent block by root
+    category: processing
+    transitions:
+    - guard: IsBlockAlreadyAvailable
+      actions: []
+      next_state: regular_sync.block_validating
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: blocks_by_roots
+        lines:
+        - 947
+        - 959
+      method_calls: []
+      scenario_ids:
+      - parent-found-by-root
+      transition_type: normal
+    - guard: IsParentBlockUnknown
+      actions:
+      - SearchUnknownBlockByRoot
+      next_state: regular_sync.parent_block_requesting
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: unfinalized_block_by_root
+        lines:
+        - 659
+        - 664
+      method_calls: []
+      scenario_ids:
+      - parent-not-found-retry
+      transition_type: error
+  - id: regular_sync.block_delayed_until_slot
+    label: Block delayed until slot
+    category: pending
+    transitions:
+    - guard: IsSlotWithinAttestationPropagationRange
+      actions: []
+      next_state: regular_sync.block_validating
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - slot-reached
+      transition_type: time
+  - id: regular_sync.block_delayed_until_blobs
+    label: Block delayed until blobs available
+    category: pending
+    transitions:
+    - guard: IsBlobSidecarFirstForTuple
+      actions: []
+      next_state: regular_sync.block_importing
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - blobs-arrived
+      transition_type: normal
+    - guard: IsForwardSynced
+      actions:
+      - GetLocalPayloadFromEngine
+      next_state: regular_sync.blobs_requesting_from_el
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_block
+        lines:
+        - 601
+        - 953
+      method_calls: []
+      scenario_ids:
+      - request-blobs-el
+      transition_type: normal
+    - guard: IsDelayedBlobBeyondFinalizedSlot
+      actions:
+      - PruneDelayedUntilBlobs
+      next_state: regular_sync.gossip_message_received
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - delayed-blob-pruned
+      transition_type: boundary
+  - id: regular_sync.blobs_requesting_from_el
+    label: Requesting blobs from execution engine
+    category: processing
+    transitions:
+    - guard: IsBlobSidecarFirstForTuple
+      actions: []
+      next_state: regular_sync.block_importing
+      evidence:
+        file: fork_choice_control/src/helpers.rs
+        function: on_block_with_missing_blobs
+        lines:
+        - 365
+        - 413
+      method_calls: []
+      scenario_ids:
+      - el-blobs-received
+      transition_type: normal
+    - guard: IsExecutionLayerSyncing
+      actions: []
+      next_state: regular_sync.block_delayed_until_blobs
+      evidence:
+        file: fork_choice_control/src/helpers.rs
+        function: on_block_with_missing_blobs
+        lines:
+        - 365
+        - 413
+      method_calls: []
+      scenario_ids:
+      - el-syncing
+      transition_type: error
+  - id: regular_sync.blob_sidecar_validating
+    label: Blob sidecar validating
+    category: processing
+    transitions:
+    - guard: IsProposerSignatureValid
+      actions:
+      - MarkBlobSidecarSignatureValidated
+      next_state: regular_sync.blob_sidecar_handling
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: validate_blob_sidecar
+        lines:
+        - 1992
+        - 2029
+      method_calls: []
+      scenario_ids:
+      - blob-valid
+      transition_type: normal
+    - guard: IsBlobSidecarIndexOutOfBounds
+      actions:
+      - RejectBlock
+      next_state: regular_sync.blob_sidecar_rejected
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-invalid
+      transition_type: error
+    - guard: IsParentBlockUnknown
+      actions:
+      - DelayBlockUntilParent
+      next_state: regular_sync.blob_delayed_until_parent
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-parent-missing
+      transition_type: normal
+    - guard: IsSlotBeyondMaxAllowed
+      actions:
+      - DelayBlockUntilSlot
+      next_state: regular_sync.blob_delayed_until_slot
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-future-slot
+      transition_type: time
+    - guard: IsStateBeforeAttestationEpoch
+      actions: []
+      next_state: regular_sync.blob_delayed_until_state
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-state-missing
+      transition_type: normal
+  - id: regular_sync.blob_sidecar_handling
+    label: Blob sidecar handling result
+    category: processing
+    transitions:
+    - guard: IsBlobSidecarFirstForTuple
+      actions:
+      - HandleBlobSidecarAccept
+      - PropagateValidationResultIgnore
+      next_state: regular_sync.gossip_message_received
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-accepted
+      transition_type: normal
+    - guard: BlockAlreadyKnown
+      actions:
+      - PropagateValidationResultIgnore
+      next_state: regular_sync.gossip_message_received
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-duplicate
+      transition_type: normal
+  - id: regular_sync.blob_sidecar_rejected
+    label: Blob sidecar rejected
+    category: error
+    transitions:
+    - guard: IsBlockOriginGossip
+      actions:
+      - PropagateValidationResultReject
+      - GossipPenalizePeer
+      next_state: regular_sync.gossip_message_received
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-rejected-gossip
+      transition_type: error
+  - id: regular_sync.blob_delayed_until_parent
+    label: Blob delayed until parent block
+    category: pending
+    transitions:
+    - guard: IsBlockParentAvailable
+      actions: []
+      next_state: regular_sync.blob_sidecar_validating
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-parent-found
+      transition_type: normal
+    - guard: IsParentBlockUnknown
+      actions:
+      - SendBlockNeededRequest
+      next_state: regular_sync.parent_block_requesting
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-parent-request
+      transition_type: normal
+  - id: regular_sync.blob_delayed_until_slot
+    label: Blob delayed until slot
+    category: pending
+    transitions:
+    - guard: IsSlotWithinAttestationPropagationRange
+      actions: []
+      next_state: regular_sync.blob_sidecar_validating
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-slot-reached
+      transition_type: time
+  - id: regular_sync.blob_delayed_until_state
+    label: Blob delayed until state ready with block retry
+    category: pending
+    transitions:
+    - guard: IsBlockRootKnownInStore
+      actions: []
+      next_state: regular_sync.blob_sidecar_validating
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-state-ready
+      transition_type: normal
+    - guard: IsParentBlockUnknown
+      actions:
+      - SendBlockNeededRequest
+      next_state: regular_sync.parent_block_requesting
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-state-parent-request
+      transition_type: normal
+    - guard: IsBlockAlreadyAvailable
+      actions:
+      - HandleUnknownParentBlock
+      next_state: regular_sync.block_validating
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      method_calls: []
+      scenario_ids:
+      - blob-state-block-retry
+      transition_type: normal
+  - id: regular_sync.attestation_buffering
+    label: Attestation buffering and validation
+    category: processing
+    transitions:
+    - guard: IsAttestationWithinInclusionWindow
+      actions:
+      - HandleAttestationAccept
+      - PropagateAttestationIfTimely
+      next_state: regular_sync.gossip_message_received
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - attestation-valid
+      transition_type: normal
+    - guard: IsAttestationLate
+      actions:
+      - PropagateValidationResultIgnore
+      next_state: regular_sync.gossip_message_received
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - attestation-late
+      transition_type: time
+    - guard: IsAttestationFromFuture
+      actions:
+      - PropagateValidationResultIgnore
+      next_state: regular_sync.gossip_message_received
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - attestation-future
+      transition_type: error
+    - guard: IsBlockInBeaconDBForAttestation
+      actions:
+      - QueueAggregateAttestationWithDelay
+      next_state: regular_sync.gossip_message_received
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - attestation-block-missing
+      transition_type: normal
+  - id: regular_sync.missing_blobs_handling
+    label: Handling block with missing blobs from EL
+    category: processing
+    transitions:
+    - guard: IsForwardSynced
+      actions:
+      - GetLocalPayloadFromEngine
+      next_state: regular_sync.blobs_requesting_from_el
+      evidence:
+        file: fork_choice_control/src/helpers.rs
+        function: on_block_with_missing_blobs
+        lines:
+        - 365
+        - 413
+      method_calls: []
+      scenario_ids:
+      - missing-blobs-el-request
+      transition_type: normal
+    - guard: IsExecutionLayerSyncing
+      actions: []
+      next_state: regular_sync.block_delayed_until_blobs
+      evidence:
+        file: fork_choice_control/src/helpers.rs
+        function: on_block_with_missing_blobs
+        lines:
+        - 365
+        - 413
+      method_calls: []
+      scenario_ids:
+      - missing-blobs-el-syncing
+      transition_type: error
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: 'Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block from a remote checkpoint sync server (or local DB), verifies the state
+    root, initializes fork-choice from the anchor, and optionally backfills historical
+    blocks toward genesis. In grandine, the state load strategy is determined by the
+    --force-checkpoint-sync flag: Remote forces a fetch from a checkpoint sync URL,
+    while Auto attempts local DB first and falls back to remote. Anchor state root
+    verification can be skipped (Trust mode) when the state originates from checkpoint
+    sync.'
+  mode: async
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Determine State Load Strategy
+    category: mode
+    transitions:
+    - guard: IsForceCheckpointSyncConfigured
+      actions:
+      - SetStateLoadStrategyRemote
+      next_state: checkpoint_sync.fetch_remote
+      evidence:
+        file: grandine/src/main.rs
+        function: run
+        lines:
+        - 222
+        - 228
+      method_calls:
+      - name: StateLoadStrategy::Remote
+        normalized_method: SetStateLoadStrategyRemote
+        evidence:
+          file: grandine/src/main.rs
+          function: run
+          lines:
+          - 223
+          - 227
+      scenario_ids:
+      - force-checkpoint-sync
+      transition_type: normal
+    - guard: IsAutoStateLoadStrategy
+      actions:
+      - SetStateLoadStrategyAuto
+      next_state: checkpoint_sync.load_local
+      evidence:
+        file: grandine/src/main.rs
+        function: run
+        lines:
+        - 229
+        - 236
+      method_calls:
+      - name: StateLoadStrategy::Auto
+        normalized_method: SetStateLoadStrategyAuto
+        evidence:
+          file: grandine/src/main.rs
+          function: run
+          lines:
+          - 230
+          - 236
+      scenario_ids:
+      - auto-load
+      transition_type: normal
+    - guard: IsAnchorStateLoadStrategy
+      actions:
+      - SetStateLoadStrategyAnchor
+      next_state: checkpoint_sync.anchor_loaded
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 192
+        - 197
+      method_calls:
+      - name: StateLoadStrategy::Anchor
+        normalized_method: SetStateLoadStrategyAnchor
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 193
+          - 197
+      scenario_ids:
+      - anchor-strategy-direct
+      transition_type: normal
+  - id: checkpoint_sync.load_local
+    label: Attempt Local State Load and Checkpoint Sync URL
+    category: state
+    transitions:
+    - guard: IsLocalStateStorageEmptyAndCheckpointSyncUrlPresent
+      actions:
+      - FetchBootstrapFromCheckpointRoot
+      next_state: checkpoint_sync.fetch_remote
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 131
+        - 151
+      method_calls:
+      - name: load_finalized_from_remote
+        normalized_method: FetchBootstrapFromCheckpointRoot
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 139
+          - 144
+      scenario_ids:
+      - no-local-db-remote-available
+      transition_type: normal
+    - guard: IsAnchorCheckpointAlreadyLoadedFromRemote
+      actions:
+      - UseCachedCheckpoint
+      next_state: checkpoint_sync.anchor_loaded
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 133
+        - 140
+      method_calls:
+      - name: checkpoint_synced
+        normalized_method: UseCachedCheckpoint
+        evidence:
+          file: types/src/nonstandard.rs
+          function: checkpoint_synced
+          lines:
+          - 576
+          - 581
+      scenario_ids:
+      - cached-remote-checkpoint
+      transition_type: normal
+    - guard: IsCheckpointSyncUrlPresentButLocalDbExists
+      actions:
+      - WarnSkippingCheckpointSync
+      next_state: checkpoint_sync.use_local
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 153
+        - 158
+      method_calls:
+      - name: warn_with_peers
+        normalized_method: WarnSkippingCheckpointSync
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 153
+          - 157
+      scenario_ids:
+      - local-db-skips-remote
+      transition_type: normal
+    - guard: IsLocalStateStorageFull
+      actions:
+      - LoadStateStorage
+      next_state: checkpoint_sync.anchor_loaded
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 160
+        - 165
+      method_calls: []
+      scenario_ids:
+      - local-full-state
+      transition_type: normal
+    - guard: IsLocalStateStorageUnfinalizedOnly
+      actions:
+      - LoadAnchorCheckpointFromProvider
+      next_state: checkpoint_sync.anchor_loaded
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 167
+        - 173
+      method_calls:
+      - name: anchor_checkpoint_provider.checkpoint
+        normalized_method: LoadAnchorCheckpointFromProvider
+        evidence:
+          file: genesis/src/lib.rs
+          function: checkpoint
+          lines:
+          - 284
+          - 288
+      scenario_ids:
+      - unfinalized-only
+      transition_type: normal
+    - guard: IsLocalStateStorageNone
+      actions:
+      - LoadAnchorCheckpointFromProvider
+      next_state: checkpoint_sync.anchor_loaded
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 175
+        - 182
+      method_calls:
+      - name: anchor_checkpoint_provider.checkpoint
+        normalized_method: LoadAnchorCheckpointFromProvider
+        evidence:
+          file: genesis/src/lib.rs
+          function: checkpoint
+          lines:
+          - 284
+          - 288
+      scenario_ids:
+      - no-local-no-remote
+      transition_type: normal
+    - guard: IsCheckpointSyncFailed
+      actions:
+      - WarnCheckpointSyncError
+      next_state: checkpoint_sync.use_local
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 147
+        - 152
+      method_calls:
+      - name: warn_with_peers
+        normalized_method: WarnCheckpointSyncError
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 151
+          - 152
+      scenario_ids:
+      - remote-fetch-fail-fallback-local
+      transition_type: error
+  - id: checkpoint_sync.fetch_remote
+    label: Fetch Finalized State from Remote Checkpoint Server
+    category: network
+    transitions:
+    - guard: IsRemoteFetchSuccessful
+      actions:
+      - FetchBootstrapFromCheckpointRoot
+      next_state: checkpoint_sync.anchor_loaded
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 142
+        - 150
+      method_calls:
+      - name: load_finalized_from_remote
+        normalized_method: FetchBootstrapFromCheckpointRoot
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 142
+          - 148
+      scenario_ids:
+      - remote-fetch-ok
+      transition_type: normal
+    - guard: IsCheckpointSyncFailed
+      actions:
+      - ThrowErrorCheckpointSyncFailed
+      next_state: checkpoint_sync.init
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 145
+        - 149
+      method_calls:
+      - name: context(Error::CheckpointSyncFailed)
+        normalized_method: ThrowErrorCheckpointSyncFailed
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 145
+          - 149
+      scenario_ids:
+      - remote-fetch-fail-force
+      transition_type: error
+    - guard: IsRemoteFetchSuccessful
+      actions:
+      - FetchBootstrapFromCheckpointRoot
+      next_state: checkpoint_sync.anchor_loaded
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 183
+        - 191
+      method_calls:
+      - name: load_finalized_from_remote
+        normalized_method: FetchBootstrapFromCheckpointRoot
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 183
+          - 189
+      scenario_ids:
+      - remote-fetch-ok-force
+      transition_type: normal
+    - guard: IsCheckpointSyncFailed
+      actions:
+      - ThrowErrorCheckpointSyncFailed
+      next_state: checkpoint_sync.init
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 185
+        - 190
+      method_calls:
+      - name: context(Error::CheckpointSyncFailed)
+        normalized_method: ThrowErrorCheckpointSyncFailed
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 185
+          - 190
+      scenario_ids:
+      - remote-fetch-fail-force-strategy
+      transition_type: error
+  - id: checkpoint_sync.use_local
+    label: Use Local Database State
+    category: state
+    transitions:
+    - guard: IsLocalStateStorageFull
+      actions:
+      - LoadStateStorage
+      next_state: checkpoint_sync.anchor_loaded
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 160
+        - 165
+      method_calls: []
+      scenario_ids:
+      - local-full-state
+      transition_type: normal
+    - guard: IsLocalStateStorageUnfinalizedOnly
+      actions:
+      - LoadAnchorCheckpointFromProvider
+      next_state: checkpoint_sync.anchor_loaded
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 167
+        - 173
+      method_calls:
+      - name: anchor_checkpoint_provider.checkpoint
+        normalized_method: LoadAnchorCheckpointFromProvider
+        evidence:
+          file: genesis/src/lib.rs
+          function: checkpoint
+          lines:
+          - 284
+          - 288
+      scenario_ids:
+      - local-unfinalized-only
+      transition_type: normal
+    - guard: IsLocalStateStorageNone
+      actions:
+      - LoadAnchorCheckpointFromProvider
+      next_state: checkpoint_sync.anchor_loaded
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 175
+        - 182
+      method_calls:
+      - name: anchor_checkpoint_provider.checkpoint
+        normalized_method: LoadAnchorCheckpointFromProvider
+        evidence:
+          file: genesis/src/lib.rs
+          function: checkpoint
+          lines:
+          - 284
+          - 288
+      scenario_ids:
+      - local-none-fallback
+      transition_type: normal
+  - id: checkpoint_sync.anchor_loaded
+    label: Anchor Block and State Loaded
+    category: state
+    transitions:
+    - guard: IsPubkeyCacheLoadFailed
+      actions:
+      - WarnPubkeyCacheLoadError
+      next_state: checkpoint_sync.persist_anchor
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 196
+        - 201
+      method_calls:
+      - name: warn_with_peers
+        normalized_method: WarnPubkeyCacheLoadError
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 198
+          - 200
+      scenario_ids:
+      - pubkey-cache-load-warn
+      transition_type: error
+    - guard: IsPubkeyCacheLoadSuccessful
+      actions:
+      - LoadAndPersistStateKeys
+      next_state: checkpoint_sync.persist_anchor
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 196
+        - 201
+      method_calls:
+      - name: pubkey_cache.load_and_persist_state_keys
+        normalized_method: LoadAndPersistStateKeys
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 196
+          - 197
+      scenario_ids:
+      - pubkey-cache-load-ok
+      transition_type: normal
+  - id: checkpoint_sync.persist_anchor
+    label: Persist Anchor Block and State to Database
+    category: state
+    transitions:
+    - guard: IsAnchorBlockPersisted
+      actions:
+      - StoreInitialAnchor
+      next_state: checkpoint_sync.verify_anchor
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 210
+        - 218
+      method_calls:
+      - name: database.put_batch
+        normalized_method: StoreInitialAnchor
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 210
+          - 215
+      scenario_ids:
+      - anchor-persisted
+      transition_type: normal
+    - guard: IsDatabaseBatchWriteFailed
+      actions:
+      - ThrowError
+      next_state: checkpoint_sync.init
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 210
+        - 216
+      method_calls:
+      - name: serialize
+        normalized_method: ThrowError
+        evidence:
+          file: fork_choice_control/src/storage.rs
+          function: load
+          lines:
+          - 210
+          - 215
+      scenario_ids:
+      - db-write-fail
+      transition_type: error
+  - id: checkpoint_sync.verify_anchor
+    label: Verify Anchor State Root
+    category: validation
+    transitions:
+    - guard: IsAnchorFromCheckpointSync
+      actions:
+      - TrustAnchorStateRoot
+      next_state: checkpoint_sync.init_fork_choice
+      evidence:
+        file: transition_functions/src/unphased/state_transition.rs
+        function: verify
+        lines:
+        - 27
+        - 32
+      method_calls:
+      - name: state.set_cached_root
+        normalized_method: TrustAnchorStateRoot
+        evidence:
+          file: transition_functions/src/unphased/state_transition.rs
+          function: verify
+          lines:
+          - 28
+          - 30
+      scenario_ids:
+      - trust-checkpoint-state-root
+      transition_type: normal
+    - guard: IsAnchorStateRootMatched
+      actions:
+      - VerifyBlockStateRoot
+      next_state: checkpoint_sync.init_fork_choice
+      evidence:
+        file: transition_functions/src/unphased/state_transition.rs
+        function: verify
+        lines:
+        - 21
+        - 26
+      method_calls:
+      - name: state.hash_tree_root
+        normalized_method: VerifyBlockStateRoot
+        evidence:
+          file: transition_functions/src/unphased/state_transition.rs
+          function: verify
+          lines:
+          - 22
+          - 23
+      scenario_ids:
+      - state-root-ok
+      transition_type: normal
+    - guard: IsStateRootMismatch
+      actions:
+      - ThrowErrorStateRootMismatch
+      next_state: checkpoint_sync.init
+      evidence:
+        file: transition_functions/src/unphased/state_transition.rs
+        function: verify
+        lines:
+        - 22
+        - 26
+      method_calls:
+      - name: ensure!
+        normalized_method: ThrowErrorStateRootMismatch
+        evidence:
+          file: transition_functions/src/unphased/state_transition.rs
+          function: verify
+          lines:
+          - 24
+          - 26
+      scenario_ids:
+      - state-root-mismatch
+      transition_type: error
+  - id: checkpoint_sync.init_fork_choice
+    label: Initialize Fork Choice from Anchor
+    category: fork
+    transitions:
+    - guard: IsFirstFinalizedCheckpoint
+      actions:
+      - InitializeForkChoiceFromAnchor
+      - ForceCheckpoint
+      next_state: checkpoint_sync.syncing
+      evidence:
+        file: fork_choice_control/src/queries.rs
+        function: finalized_checkpoint
+        lines:
+        - 802
+        - 804
+      method_calls:
+      - name: store_snapshot().finalized_checkpoint
+        normalized_method: InitializeForkChoiceFromAnchor
+        evidence:
+          file: fork_choice_control/src/queries.rs
+          function: finalized_checkpoint
+          lines:
+          - 802
+          - 804
+      scenario_ids:
+      - first-checkpoint-init
+      transition_type: normal
+    - guard: ShouldWaitForJustifiedState
+      actions:
+      - FetchCheckpointStateFromStoreOrRegen
+      next_state: checkpoint_sync.wait_justified_state
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: should_wait_for_justified_state
+        lines:
+        - 861
+        - 871
+      method_calls:
+      - name: should_wait_for_justified_state
+        normalized_method: FetchCheckpointStateFromStoreOrRegen
+        evidence:
+          file: fork_choice_store/src/store.rs
+          function: should_wait_for_justified_state
+          lines:
+          - 861
+          - 871
+      scenario_ids:
+      - wait-for-justified
+      transition_type: normal
+  - id: checkpoint_sync.wait_justified_state
+    label: Waiting for Justified Checkpoint State
+    category: state
+    transitions:
+    - guard: IsCheckpointStateCacheHit
+      actions:
+      - GetCheckpointStateFromCache
+      - AddCheckpointState
+      next_state: checkpoint_sync.init_fork_choice
+      evidence:
+        file: fork_choice_control/src/queries.rs
+        function: checkpoint_state
+        lines:
+        - 969
+        - 979
+      method_calls:
+      - name: store_snapshot.checkpoint_state
+        normalized_method: GetCheckpointStateFromCache
+        evidence:
+          file: fork_choice_control/src/queries.rs
+          function: checkpoint_state
+          lines:
+          - 970
+          - 972
+      scenario_ids:
+      - checkpoint-cache-hit
+      transition_type: normal
+    - guard: IsCheckpointStateCacheMiss
+      actions:
+      - FetchCheckpointStateFromStoreOrRegen
+      next_state: checkpoint_sync.init_fork_choice
+      evidence:
+        file: fork_choice_control/src/queries.rs
+        function: checkpoint_state
+        lines:
+        - 969
+        - 979
+      method_calls:
+      - name: state_cache.try_state_at_slot
+        normalized_method: FetchCheckpointStateFromStoreOrRegen
+        evidence:
+          file: fork_choice_control/src/queries.rs
+          function: checkpoint_state
+          lines:
+          - 974
+          - 979
+      scenario_ids:
+      - checkpoint-cache-miss-regen
+      transition_type: normal
+    - guard: IsCheckpointStateNotPresent
+      actions:
+      - SpawnCheckpointStateTask
+      next_state: checkpoint_sync.wait_justified_state
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_block
+        lines:
+        - 601
+        - 953
+      method_calls:
+      - name: spawn_checkpoint_state_task
+        normalized_method: SpawnCheckpointStateTask
+        evidence:
+          file: fork_choice_control/src/mutator.rs
+          function: handle_block
+          lines:
+          - 940
+          - 950
+      scenario_ids:
+      - spawn-checkpoint-state-task-block
+      transition_type: normal
+    - guard: IsCheckpointStateNotPresent
+      actions:
+      - SpawnCheckpointStateTask
+      next_state: checkpoint_sync.wait_justified_state
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_attestation
+        lines:
+        - 1139
+        - 1279
+      method_calls:
+      - name: spawn_checkpoint_state_task
+        normalized_method: SpawnCheckpointStateTask
+        evidence:
+          file: fork_choice_control/src/mutator.rs
+          function: handle_attestation
+          lines:
+          - 1155
+          - 1165
+      scenario_ids:
+      - spawn-checkpoint-state-task-attestation
+      transition_type: normal
+    - guard: IsCheckpointStatePresent
+      actions:
+      - RetryAttestation
+      next_state: checkpoint_sync.syncing
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_attestation
+        lines:
+        - 1139
+        - 1279
+      method_calls:
+      - name: retry_attestation
+        normalized_method: RetryAttestation
+        evidence:
+          file: fork_choice_control/src/mutator.rs
+          function: handle_attestation
+          lines:
+          - 1140
+          - 1142
+      scenario_ids:
+      - retry-attestation-after-checkpoint
+      transition_type: normal
+    - guard: IsCheckpointStatePresent
+      actions:
+      - AcceptBlock
+      next_state: checkpoint_sync.syncing
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_block
+        lines:
+        - 601
+        - 953
+      method_calls:
+      - name: accept_block
+        normalized_method: AcceptBlock
+        evidence:
+          file: fork_choice_control/src/mutator.rs
+          function: handle_block
+          lines:
+          - 930
+          - 935
+      scenario_ids:
+      - accept-block-after-checkpoint
+      transition_type: normal
+  - id: checkpoint_sync.syncing
+    label: Forward Sync to Head
+    category: mode
+    transitions:
+    - guard: IsForwardSynced
+      actions:
+      - SetForwardSynced
+      next_state: checkpoint_sync.backfill_check
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - forward-synced
+      transition_type: normal
+    - guard: IsHeadSlotBeyondHighestFinalizedSlot
+      actions:
+      - SetForwardSynced
+      next_state: checkpoint_sync.backfill_check
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - head-at-or-beyond-finalized
+      transition_type: normal
+    - guard: IsNetworkStateNotRunning
+      actions:
+      - WaitForInitialSync
+      next_state: checkpoint_sync.syncing
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - network-not-started
+      transition_type: normal
+    - guard: ShouldWaitForJustifiedState
+      actions:
+      - FetchCheckpointStateFromStoreOrRegen
+      next_state: checkpoint_sync.wait_justified_state
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: validate_block_with_custom_state_transition
+        lines:
+        - 1240
+        - 1252
+      method_calls:
+      - name: should_wait_for_justified_state
+        normalized_method: FetchCheckpointStateFromStoreOrRegen
+        evidence:
+          file: fork_choice_store/src/store.rs
+          function: validate_block_with_custom_state_transition
+          lines:
+          - 1240
+          - 1243
+      scenario_ids:
+      - block-waits-for-justified-state
+      transition_type: normal
+    - guard: IsBlockFromPriorEpoch
+      actions:
+      - FetchCheckpointStateFromStoreOrRegen
+      next_state: checkpoint_sync.wait_justified_state
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: validate_block_with_custom_state_transition
+        lines:
+        - 1246
+        - 1252
+      method_calls:
+      - name: should_wait_for_justified_state
+        normalized_method: FetchCheckpointStateFromStoreOrRegen
+        evidence:
+          file: fork_choice_store/src/store.rs
+          function: validate_block_with_custom_state_transition
+          lines:
+          - 1249
+          - 1252
+      scenario_ids:
+      - block-prior-epoch-waits-justified
+      transition_type: normal
+    - guard: IsBlockBlacklisted
+      actions:
+      - RejectBlock
+      next_state: checkpoint_sync.syncing
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: validate_block_with_custom_state_transition
+        lines:
+        - 1148
+        - 1150
+      method_calls: []
+      scenario_ids:
+      - block-blacklisted-during-sync
+      transition_type: error
+    - guard: IsParentBlockUnknown
+      actions:
+      - DelayBlockUntilParent
+      next_state: checkpoint_sync.syncing
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: validate_block_with_custom_state_transition
+        lines:
+        - 1157
+        - 1159
+      method_calls: []
+      scenario_ids:
+      - parent-unknown-during-sync
+      transition_type: normal
+    - guard: IsForkDenebOrLater
+      actions:
+      - DelayBlockUntilBlobs
+      next_state: checkpoint_sync.syncing
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: validate_block_with_custom_state_transition
+        lines:
+        - 1168
+        - 1175
+      method_calls:
+      - name: BlockAction::DelayUntilBlobs
+        normalized_method: DelayBlockUntilBlobs
+        evidence:
+          file: fork_choice_store/src/store.rs
+          function: validate_block_with_custom_state_transition
+          lines:
+          - 1171
+          - 1175
+      scenario_ids:
+      - delay-until-blobs-during-sync
+      transition_type: boundary
+    - guard: IsFuluNotScheduled
+      actions:
+      - DelayBlockUntilBlobs
+      next_state: checkpoint_sync.syncing
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: validate_block_with_custom_state_transition
+        lines:
+        - 1168
+        - 1175
+      method_calls:
+      - name: BlockAction::DelayUntilBlobs
+        normalized_method: DelayBlockUntilBlobs
+        evidence:
+          file: fork_choice_store/src/store.rs
+          function: validate_block_with_custom_state_transition
+          lines:
+          - 1173
+          - 1175
+      scenario_ids:
+      - delay-until-blobs-pre-peerdas
+      transition_type: boundary
+  - id: checkpoint_sync.backfill_check
+    label: Check Backfill Requirements
+    category: mode
+    transitions:
+    - guard: IsBackfillNotEnabled
+      actions:
+      - MarkBackfillComplete
+      next_state: checkpoint_sync.complete
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - backfill-disabled
+      transition_type: normal
+    - guard: IsGenesisSync
+      actions:
+      - MarkBackfillComplete
+      next_state: checkpoint_sync.complete
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - genesis-sync-no-backfill
+      transition_type: normal
+    - guard: IsBackSyncDefaultMode
+      actions:
+      - LoadBackSyncFromDatabase
+      next_state: checkpoint_sync.backfill
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - backfill-enabled
+      transition_type: normal
+    - guard: HasNoLastBackSyncedBlock
+      actions:
+      - ThrowError
+      next_state: checkpoint_sync.backfill
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - no-last-backsynced-block
+      transition_type: error
+  - id: checkpoint_sync.backfill
+    label: Backfill Historical Blocks Toward Genesis
+    category: state
+    transitions:
+    - guard: IsBackfillSyncAborted
+      actions:
+      - RestartFailedBackFillSync
+      next_state: checkpoint_sync.backfill
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - backfill-aborted-restart
+      transition_type: error
+    - guard: IsBackFillStateFailed
+      actions:
+      - RestartFailedBackFillSync
+      next_state: checkpoint_sync.backfill
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - backfill-failed-restart
+      transition_type: error
+    - guard: IsCustodyBackFillStatePending
+      actions:
+      - RestartFailedCustodyBackFillSync
+      next_state: checkpoint_sync.backfill
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - custody-backfill-pending-restart
+      transition_type: error
+    - guard: IsCustodyBackfillErrorPaused
+      actions:
+      - PauseCustodyBackfillSync
+      next_state: checkpoint_sync.backfill
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - custody-backfill-paused
+      transition_type: error
+    - guard: IsSlotAtGenesisSlot
+      actions:
+      - SetBackSynced
+      next_state: checkpoint_sync.complete
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - reached-genesis
+      transition_type: boundary
+    - guard: IsCustodyBackfillAtGenesisSlot
+      actions:
+      - SetBackSynced
+      next_state: checkpoint_sync.complete
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - custody-reached-genesis
+      transition_type: boundary
+    - guard: IsCustodyBackfillSyncCompleted
+      actions:
+      - SetBeaconCustodyGroupsBackfilled
+      next_state: checkpoint_sync.complete
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - custody-backfill-complete
+      transition_type: normal
+    - guard: IsBackfillNotEnabled
+      actions:
+      - MarkBackfillComplete
+      next_state: checkpoint_sync.complete
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - backfill-disabled-mid
+      transition_type: normal
+    - guard: IsBatchColumnsNeeded
+      actions:
+      - SendBlobsRequest
+      - SendColumnsRequest
+      next_state: checkpoint_sync.backfill
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - post-deneb-blob-backfill
+      transition_type: boundary
+    - guard: IsColumnDaBoundaryNotReached
+      actions:
+      - SendCustodyBackfillDataColumnsBatchRequest
+      next_state: checkpoint_sync.backfill
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - column-da-backfill
+      transition_type: boundary
+  - id: checkpoint_sync.complete
+    label: Checkpoint Sync Complete
+    category: mode
+    transitions:
+    - guard: IsSyncingFinalized
+      actions:
+      - SendFinalizedCheckpointEvent
+      next_state: checkpoint_sync.complete
+      evidence:
+        file: fork_choice_control/src/events.rs
+        function: send_finalized_checkpoint_event
+        lines:
+        - 242
+        - 255
+      method_calls:
+      - name: send_finalized_checkpoint_event_internal
+        normalized_method: SendFinalizedCheckpointEvent
+        evidence:
+          file: fork_choice_control/src/events.rs
+          function: send_finalized_checkpoint_event
+          lines:
+          - 243
+          - 248
+      scenario_ids:
+      - finalized-event-sent
+      transition_type: normal
+    - guard: WasNotBackSyncedNowSynced
+      actions:
+      - SetBackSynced
+      next_state: checkpoint_sync.complete
+      evidence: null
+      method_calls: []
+      scenario_ids:
+      - backsync-completed
+      transition_type: normal
+- id: attestation_generate
+  name: Attestation Generation
+  description: 'Validator attestation duty: fetch committee assignment, wait until
+    1/3 into slot (4s), get attestation data (source/target/head), build Attestation
+    with committee bit, sign with BLS key (slashing protection), publish to attestation
+    subnet. Covers both validator-internal and HTTP API submission paths.'
+  mode: ''
+  initial_state: attestation_generate.duty_received
+  states:
+  - id: attestation_generate.duty_received
+    label: Attestation duty received from slot event
+    category: mode
+    transitions:
+    - guard: IsCurrentSlotOrActiveValidatorsEmpty
+      actions:
+      - SkipAttestationTooLate
+      next_state: attestation_generate.skipped
+      evidence:
+        file: validator/src/validator.rs
+        function: run_internal
+        lines:
+        - 261
+        - 510
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsAttestationDeadlineReached
+      actions:
+      - GetCurrentSlotFromGenesisTime
+      next_state: attestation_generate.wait_attestation_time
+      evidence:
+        file: validator/src/validator.rs
+        function: run_internal
+        lines:
+        - 261
+        - 310
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsTooLateForAttestationCreation
+      actions:
+      - SkipAttestationTooLate
+      next_state: attestation_generate.skipped
+      evidence:
+        file: validator/src/validator.rs
+        function: run_internal
+        lines:
+        - 261
+        - 310
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsGenesisTimeZero
+      actions:
+      - GetCurrentSlotFromGenesisTime
+      next_state: attestation_generate.wait_attestation_time
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAttestationSlotBeforeCurrentSlot
+      actions:
+      - SkipAttestationTooLate
+      next_state: attestation_generate.skipped
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: attestation_generate.wait_attestation_time
+    label: Wait for 1/3 slot time before attesting
+    category: time
+    transitions:
+    - guard: IsAttestationDeadlineReached
+      actions:
+      - GetCurrentSlotFromGenesisTime
+      next_state: attestation_generate.fetch_slot_head
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsTooLateForAttestationCreation
+      actions:
+      - SkipAttestationTooLate
+      next_state: attestation_generate.skipped
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsAttestationSlotBeforeCurrentSlot
+      actions:
+      - SkipAttestationTooLate
+      next_state: attestation_generate.skipped
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: attestation_generate.fetch_slot_head
+    label: Fetch slot head and committee assignment
+    category: state
+    transitions:
+    - guard: IsEpochNotAdvanced
+      actions:
+      - SkipAttestationTooLate
+      next_state: attestation_generate.skipped
+      evidence:
+        file: validator_statistics/src/attestations.rs
+        function: epoch_attestation_assignments
+        lines:
+        - 259
+        - 265
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsSlotAtGenesisSlot
+      actions:
+      - SkipAttestationTooLate
+      next_state: attestation_generate.skipped
+      evidence:
+        file: validator_statistics/src/attestations.rs
+        function: epoch_attestation_assignments
+        lines:
+        - 259
+        - 265
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsHeadBlockTimely
+      actions:
+      - MapAttestationCommittees
+      next_state: attestation_generate.compute_attestation_data
+      evidence:
+        file: validator_statistics/src/attestations.rs
+        function: epoch_attestation_assignments
+        lines:
+        - 259
+        - 289
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsHeadSlotLagBeyondSyncTolerance
+      actions:
+      - SkipAttestationTooLate
+      next_state: attestation_generate.skipped
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsHeadBlockNotTimelyForReorg
+      actions:
+      - SkipAttestationTooLate
+      next_state: attestation_generate.skipped
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: attestation_generate.compute_attestation_data
+    label: Compute attestation data (source/target/head) from slot head
+    category: state
+    transitions:
+    - guard: IsBlockInBeaconDBForAttestation
+      actions:
+      - ValidateAttestationInForkChoiceForStateRoot
+      next_state: attestation_generate.validate_head_block
+      evidence:
+        file: http_api/src/standard.rs
+        function: build_attestation_item
+        lines:
+        - 3924
+        - 3940
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsBlockRootNilForBootstrap
+      actions:
+      - SendBlockNeededRequest
+      next_state: attestation_generate.wait_missing_block
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsPostElectraForkEpoch
+      actions:
+      - MapAttestationCommittees
+      next_state: attestation_generate.build_attestation
+      evidence:
+        file: helper_functions/src/electra.rs
+        function: get_attesting_indices
+        lines:
+        - 82
+        - 121
+      method_calls:
+      - name: get_committee_indices
+        normalized_method: get_committee_indices
+        evidence:
+          file: helper_functions/src/electra.rs
+          function: get_attesting_indices
+          lines:
+          - 82
+          - 95
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsAttestationPhase0
+      actions:
+      - MapAttestationCommittees
+      next_state: attestation_generate.build_attestation
+      evidence:
+        file: transition_functions/src/phase0/block_processing.rs
+        function: process_attestation
+        lines:
+        - 703
+        - 730
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsPostAltairState
+      actions:
+      - MapAttestationCommittees
+      next_state: attestation_generate.build_attestation
+      evidence:
+        file: transition_functions/src/altair/block_processing.rs
+        function: process_attestation
+        lines:
+        - 910
+        - 937
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: attestation_generate.wait_missing_block
+    label: Wait for missing head block with timeout
+    category: block
+    transitions:
+    - guard: IsBlockAlreadyAvailable
+      actions:
+      - ValidateAttestationInForkChoiceForStateRoot
+      next_state: attestation_generate.validate_head_block
+      evidence:
+        file: http_api/src/standard.rs
+        function: submit_attestations_to_pool
+        lines:
+        - 3979
+        - 4010
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsRangeRequestTimedOut
+      actions:
+      - RejectBlock
+      next_state: attestation_generate.failed
+      evidence:
+        file: http_api/src/standard.rs
+        function: submit_attestations_to_pool
+        lines:
+        - 3979
+        - 4010
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: attestation_generate.validate_head_block
+    label: Validate head block exists and resolve target state
+    category: validation
+    transitions:
+    - guard: IsBlockInBeaconDBForAttestation
+      actions:
+      - LoadCheckpointState
+      next_state: attestation_generate.resolve_target_state
+      evidence:
+        file: http_api/src/standard.rs
+        function: build_attestation_item
+        lines:
+        - 3924
+        - 3945
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsBlockRootNilForBootstrap
+      actions:
+      - RejectBlock
+      next_state: attestation_generate.failed
+      evidence:
+        file: http_api/src/standard.rs
+        function: build_attestation_item
+        lines:
+        - 3924
+        - 3940
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsAttestationTargetEpochCurrentEpoch
+      actions:
+      - FetchCheckpointStateFromStoreOrRegen
+      next_state: attestation_generate.resolve_target_state
+      evidence:
+        file: http_api/src/standard.rs
+        function: submit_attestations_to_pool
+        lines:
+        - 3979
+        - 4040
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsCheckpointStatePresent
+      actions:
+      - GetCheckpointStateFromCache
+      next_state: attestation_generate.resolve_target_state
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: attestation_generate.resolve_target_state
+    label: Resolve target state for committee lookup and subnet computation
+    category: state
+    transitions:
+    - guard: IsAttestationTargetEpochCurrentEpoch
+      actions:
+      - FetchCheckpointStateFromStoreOrRegen
+      next_state: attestation_generate.build_attestation
+      evidence:
+        file: http_api/src/standard.rs
+        function: submit_attestations_to_pool
+        lines:
+        - 3979
+        - 4085
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsCheckpointStatePresent
+      actions:
+      - GetCheckpointStateFromCache
+      next_state: attestation_generate.build_attestation
+      evidence:
+        file: http_api/src/standard.rs
+        function: submit_attestations_to_pool
+        lines:
+        - 3979
+        - 4085
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsStateRootMismatch
+      actions:
+      - ThrowErrorWeakSubjectivityStateFetch
+      next_state: attestation_generate.failed
+      evidence:
+        file: http_api/src/standard.rs
+        function: build_attestation_item
+        lines:
+        - 3924
+        - 3968
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsAttestationEpochOutOfRange
+      actions:
+      - RejectBlock
+      next_state: attestation_generate.failed
+      evidence:
+        file: http_api/src/standard.rs
+        function: build_attestation_item
+        lines:
+        - 3924
+        - 3950
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: attestation_generate.build_attestation
+    label: Build attestation with committee bit (fork-aware) and compute subnet
+    category: block
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions:
+      - MapAttestationCommittees
+      next_state: attestation_generate.set_aggregation_bit_electra
+      evidence:
+        file: helper_functions/src/electra.rs
+        function: get_attesting_indices
+        lines:
+        - 82
+        - 121
+      method_calls:
+      - name: get_committee_indices
+        normalized_method: get_committee_indices
+        evidence:
+          file: helper_functions/src/electra.rs
+          function: get_attesting_indices
+          lines:
+          - 82
+          - 95
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsAttestationPhase0
+      actions:
+      - MapAttestationCommittees
+      next_state: attestation_generate.set_aggregation_bit_phase0
+      evidence:
+        file: transition_functions/src/phase0/block_processing.rs
+        function: process_attestation
+        lines:
+        - 703
+        - 730
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsPostAltairState
+      actions:
+      - MapAttestationCommittees
+      next_state: attestation_generate.set_aggregation_bit_altair
+      evidence:
+        file: transition_functions/src/altair/block_processing.rs
+        function: process_attestation
+        lines:
+        - 910
+        - 937
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: attestation_generate.set_aggregation_bit_phase0
+    label: Set aggregation bit (phase0 single committee, BLS verify)
+    category: validation
+    transitions:
+    - guard: IsAttestationBitfieldEmpty
+      actions:
+      - RejectBlock
+      next_state: attestation_generate.failed
+      evidence:
+        file: transition_functions/src/phase0/block_processing.rs
+        function: process_attestation
+        lines:
+        - 703
+        - 730
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsProposerSignatureValid
+      actions:
+      - ValidateOnAttestation
+      next_state: attestation_generate.slashing_protection_check
+      evidence:
+        file: transition_functions/src/phase0/block_processing.rs
+        function: process_attestation
+        lines:
+        - 703
+        - 730
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: attestation_generate.set_aggregation_bit_altair
+    label: Set aggregation bit (Altair with slot report, BLS verify)
+    category: validation
+    transitions:
+    - guard: IsAttestationBitfieldEmpty
+      actions:
+      - RejectBlock
+      next_state: attestation_generate.failed
+      evidence:
+        file: transition_functions/src/altair/block_processing.rs
+        function: process_attestation
+        lines:
+        - 910
+        - 937
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsProposerSignatureValid
+      actions:
+      - ValidateOnAttestation
+      next_state: attestation_generate.slashing_protection_check
+      evidence:
+        file: transition_functions/src/altair/block_processing.rs
+        function: process_attestation
+        lines:
+        - 910
+        - 937
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: attestation_generate.set_aggregation_bit_electra
+    label: Set aggregation bit (Electra committee_bits, multi-committee)
+    category: validation
+    transitions:
+    - guard: IsAttestationBitfieldEmpty
+      actions:
+      - RejectBlock
+      next_state: attestation_generate.failed
+      evidence:
+        file: helper_functions/src/electra.rs
+        function: get_attesting_indices
+        lines:
+        - 82
+        - 121
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsAttesterSlashingDoubleVote
+      actions:
+      - RejectBlock
+      next_state: attestation_generate.failed
+      evidence:
+        file: helper_functions/src/electra.rs
+        function: get_attesting_indices
+        lines:
+        - 82
+        - 121
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsProposerSignatureValid
+      actions:
+      - ValidateOnAttestation
+      next_state: attestation_generate.slashing_protection_check
+      evidence:
+        file: transition_functions/src/electra/block_processing.rs
+        function: process_attestation
+        lines:
+        - 1753
+        - 1778
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: attestation_generate.slashing_protection_check
+    label: Check slashing protection before signing
+    category: validator
+    transitions:
+    - guard: IsAttesterSlashingDoubleVote
+      actions:
+      - FindAttesterSlashing
+      next_state: attestation_generate.skipped
+      evidence:
+        file: slashing_protection/src/lib.rs
+        function: build_persistent_slashing_protector
+        lines:
+        - 1101
+        - 1124
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsSigningRecordOutdated
+      actions:
+      - CheckAttestationForSlashing
+      next_state: attestation_generate.skipped
+      evidence:
+        file: slashing_protection/src/lib.rs
+        function: build_persistent_slashing_protector
+        lines:
+        - 1101
+        - 1124
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsValidatorAlreadyExitedForSigning
+      actions:
+      - SkipInactivityUpdateForIneligibleValidator
+      next_state: attestation_generate.skipped
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsVerifySignaturesForGossip
+      actions:
+      - VerifyAttestationTargetEpochForSigning
+      next_state: attestation_generate.sign_attestation
+      evidence:
+        file: slashing_protection/src/lib.rs
+        function: build_persistent_slashing_protector
+        lines:
+        - 1101
+        - 1124
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsCheckSignatureEnabledForSlasher
+      actions:
+      - CheckAttestationForSlashing
+      next_state: attestation_generate.sign_attestation
+      evidence:
+        file: slashing_protection/src/lib.rs
+        function: build_in_memory_slashing_protector
+        lines:
+        - 1126
+        - 1132
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: attestation_generate.sign_attestation
+    label: Sign attestation with BLS key (local or Web3Signer)
+    category: validator
+    transitions:
+    - guard: IsProposerSignatureValid
+      actions:
+      - PublishAttestation
+      next_state: attestation_generate.publish
+      evidence:
+        file: signer/src/signer.rs
+        function: sign_triples_without_slashing_protection
+        lines:
+        - 414
+        - 475
+      method_calls:
+      - name: sign_without_slashing_protection
+        normalized_method: sign_without_slashing_protection
+        evidence:
+          file: signer/src/signer.rs
+          function: sign_triples_without_slashing_protection
+          lines:
+          - 440
+          - 465
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAttestationSignatureVerificationFailedForSlasher
+      actions:
+      - ThrowAttestationErrorInvalidSignature
+      next_state: attestation_generate.failed
+      evidence:
+        file: signer/src/signer.rs
+        function: sign_triples_without_slashing_protection
+        lines:
+        - 465
+        - 475
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsValidatorSubmissionMissingForEpoch
+      actions:
+      - RetryValidatorApiRequest
+      next_state: attestation_generate.sign_attestation
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: attestation_generate.publish
+    label: Publish attestation to fork choice and P2P subnet
+    category: network
+    transitions:
+    - guard: IsSlotWithinAttestationPropagationRange
+      actions:
+      - PublishBeaconAttestationOnSubnet
+      - PropagateAttestationIfTimely
+      next_state: attestation_generate.fork_choice_integrate
+      evidence:
+        file: validator/src/validator.rs
+        function: attest_and_start_aggregating
+        lines:
+        - 1121
+        - 1269
+      method_calls:
+      - name: on_singular_attestation
+        normalized_method: on_singular_attestation
+        evidence:
+          file: validator/src/validator.rs
+          function: attest_and_start_aggregating
+          lines:
+          - 1140
+          - 1150
+      - name: PublishSingularAttestation
+        normalized_method: PublishSingularAttestation
+        evidence:
+          file: validator/src/validator.rs
+          function: attest_and_start_aggregating
+          lines:
+          - 1152
+          - 1155
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsSendToValidatorFailed
+      actions:
+      - WarnSendToValidatorFailed
+      next_state: attestation_generate.failed
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: attestation_generate.fork_choice_integrate
+    label: Integrate attestation into fork choice via on_singular_attestation
+    category: fork
+    transitions:
+    - guard: IsBlockViable
+      actions:
+      - ProcessAttestationInProtoArray
+      next_state: attestation_generate.insert_agg_pool
+      evidence:
+        file: fork_choice_control/src/helpers.rs
+        function: on_singular_attestation
+        lines:
+        - 668
+        - 692
+      method_calls:
+      - name: on_singular_attestation
+        normalized_method: on_singular_attestation
+        evidence:
+          file: fork_choice_control/src/helpers.rs
+          function: on_singular_attestation
+          lines:
+          - 668
+          - 692
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsForkChoiceErrorMissingProtoArrayBlock
+      actions:
+      - ThrowForkChoiceErrorMissingProtoArrayBlock
+      next_state: attestation_generate.failed
+      evidence:
+        file: fork_choice_control/src/helpers.rs
+        function: on_singular_attestation
+        lines:
+        - 668
+        - 692
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: attestation_generate.insert_agg_pool
+    label: Insert into attestation aggregation pool
+    category: validator
+    transitions:
+    - guard: IsProposerSignatureValid
+      actions:
+      - RegisterGossipUnaggregatedAttestation
+      - RecordUnaggregatedAttestationOnPoolSubmit
+      next_state: attestation_generate.track_vote
+      evidence:
+        file: validator/src/validator.rs
+        function: attest_and_start_aggregating
+        lines:
+        - 1157
+        - 1165
+      method_calls:
+      - name: insert_attestation
+        normalized_method: insert_attestation
+        evidence:
+          file: validator/src/validator.rs
+          function: attest_and_start_aggregating
+          lines:
+          - 1157
+          - 1165
+      scenario_ids: []
+      transition_type: normal
+  - id: attestation_generate.track_vote
+    label: Track attestation head and target votes for monitoring
+    category: validator
+    transitions:
+    - guard: IsProposerSignatureValid
+      actions:
+      - RegisterAttestationBlockInclusion
+      - RecordAttestationTiming
+      next_state: attestation_generate.compute_participation_flags
+      evidence:
+        file: validator_statistics/src/attestations.rs
+        function: track_attestation_vote
+        lines:
+        - 117
+        - 146
+      method_calls:
+      - name: insert_vote
+        normalized_method: insert_vote
+        evidence:
+          file: validator_statistics/src/attestations.rs
+          function: track_attestation_vote
+          lines:
+          - 117
+          - 146
+      scenario_ids: []
+      transition_type: normal
+  - id: attestation_generate.compute_participation_flags
+    label: Compute attestation participation flags (source/target/head matching)
+    category: validation
+    transitions:
+    - guard: IsProposerSignatureValid
+      actions:
+      - GetAttestationParticipationFlagIndices
+      next_state: attestation_generate.update_slot_report
+      evidence:
+        file: helper_functions/src/accessors.rs
+        function: get_attestation_participation_flags
+        lines:
+        - 746
+        - 785
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAttestationWithinInclusionWindow
+      actions:
+      - GetAttestationParticipationFlagIndices
+      next_state: attestation_generate.update_slot_report
+      evidence:
+        file: helper_functions/src/accessors.rs
+        function: get_attestation_participation_flags
+        lines:
+        - 746
+        - 770
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsTimelyTargetPostDeneb
+      actions:
+      - GetAttestationParticipationFlagIndices
+      next_state: attestation_generate.update_slot_report
+      evidence:
+        file: helper_functions/src/accessors.rs
+        function: get_attestation_participation_flags
+        lines:
+        - 770
+        - 785
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsSlotWithinAttestationPropagationRange
+      actions:
+      - GetAttestationParticipationFlagIndices
+      next_state: attestation_generate.update_slot_report
+      evidence:
+        file: helper_functions/src/accessors.rs
+        function: get_attestation_participation_flags
+        lines:
+        - 746
+        - 785
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: attestation_generate.update_slot_report
+    label: Update slot report with attestation performance metrics
+    category: state
+    transitions:
+    - guard: IsProposerSignatureValid
+      actions:
+      - UpdateBlockPerformanceMetricsOnSlot
+      next_state: attestation_generate.send_event
+      evidence:
+        file: helper_functions/src/slot_report.rs
+        function: update_performance
+        lines:
+        - 197
+        - 241
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: attestation_generate.send_event
+    label: Send attestation event to subscribers
+    category: network
+    transitions:
+    - guard: IsProposerSignatureValid
+      actions:
+      - PropagateAttestationIfTimely
+      next_state: attestation_generate.complete
+      evidence:
+        file: fork_choice_control/src/events.rs
+        function: send_attestation_event
+        lines:
+        - 164
+        - 168
+      method_calls:
+      - name: send_attestation_event_internal
+        normalized_method: send_attestation_event_internal
+        evidence:
+          file: fork_choice_control/src/events.rs
+          function: send_attestation_event
+          lines:
+          - 164
+          - 168
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsGossipsubMessageProcessingDelayed
+      actions:
+      - PropagateAttestationIfTimely
+      next_state: attestation_generate.complete
+      evidence:
+        file: fork_choice_control/src/events.rs
+        function: send_attestation_event
+        lines:
+        - 164
+        - 168
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: attestation_generate.api_submit
+    label: 'API path: submit attestations to pool'
+    category: network
+    transitions:
+    - guard: IsBlockRootNilForBootstrap
+      actions:
+      - SendBlockNeededRequest
+      next_state: attestation_generate.wait_missing_block
+      evidence:
+        file: http_api/src/standard.rs
+        function: submit_attestations_to_pool
+        lines:
+        - 3979
+        - 4010
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsBlockAlreadyAvailable
+      actions:
+      - LoadCheckpointState
+      next_state: attestation_generate.resolve_target_state
+      evidence:
+        file: http_api/src/standard.rs
+        function: submit_attestations_to_pool
+        lines:
+        - 3979
+        - 4085
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAttestationTargetEpochCurrentEpoch
+      actions:
+      - FetchCheckpointStateFromStoreOrRegen
+      next_state: attestation_generate.resolve_target_state
+      evidence:
+        file: http_api/src/standard.rs
+        function: submit_attestations_to_pool
+        lines:
+        - 3979
+        - 4085
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsProposerSignatureValid
+      actions:
+      - PublishBeaconAttestationOnSubnet
+      - PropagateAttestationIfTimely
+      next_state: attestation_generate.fork_choice_integrate
+      evidence:
+        file: http_api/src/standard.rs
+        function: submit_attestations_to_pool
+        lines:
+        - 3979
+        - 4085
+      method_calls:
+      - name: on_api_singular_attestation_batch
+        normalized_method: on_api_singular_attestation_batch
+        evidence:
+          file: http_api/src/standard.rs
+          function: submit_attestations_to_pool
+          lines:
+          - 3979
+          - 4085
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAttestationSignatureVerificationFailedForSlasher
+      actions:
+      - ThrowAttestationErrorInvalidSignature
+      next_state: attestation_generate.failed
+      evidence:
+        file: http_api/src/standard.rs
+        function: submit_attestations_to_pool
+        lines:
+        - 3979
+        - 4085
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: attestation_generate.convert_to_single
+    label: Convert Electra attestation to single attestation for pool
+    category: validation
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions:
+      - GetAttestationParticipationFlagIndices
+      next_state: attestation_generate.insert_agg_pool
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/conversion.rs
+        function: try_convert_to_single_attestation
+        lines:
+        - 81
+        - 111
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsAttestationBitfieldEmpty
+      actions:
+      - RejectBlock
+      next_state: attestation_generate.failed
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/conversion.rs
+        function: try_convert_to_single_attestation
+        lines:
+        - 81
+        - 111
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: attestation_generate.complete
+    label: Attestation published, integrated, and event sent
+    category: mode
+    transitions: []
+  - id: attestation_generate.skipped
+    label: Attestation duty skipped
+    category: mode
+    transitions: []
+  - id: attestation_generate.failed
+    label: Attestation failed
+    category: error
+    transitions: []
+- id: block_generate
+  name: Block Generation and Proposal
+  description: 'Validator block proposal workflow: compute proposer duties for epoch,
+    prepare tick/attestation pool, call engine_forkchoiceUpdated to start EL payload
+    building, fetch local payload via engine_getPayload or fall back to builder, assemble
+    full beacon block per fork phase (attestations, deposits, slashings, sync aggregate,
+    execution payload, blob KZG commitments), validate against slashing protection,
+    sign, broadcast, and publish blob/data-column sidecars.'
+  mode: async
+  initial_state: block_generate.duty_preparation
+  states:
+  - id: block_generate.duty_preparation
+    label: 'Duty Preparation: Compute proposer indices for epoch, register prepared
+      proposers with fee recipients'
+    category: mode
+    transitions:
+    - guard: HasEmptyTodo
+      actions: []
+      next_state: block_generate.tick_handling
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/pool.rs
+        function: compute_proposer_indices_for_epoch
+        lines:
+        - 280
+        - 285
+      method_calls:
+      - name: has_precomputed_proposer_indices_in_slots
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsProposerEpochMismatch
+      actions: []
+      next_state: block_generate.tick_handling
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: add_new_prepared_proposers
+        lines:
+        - 178
+        - 187
+      method_calls:
+      - name: prepared_proposers.insert
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsEpochBoundarySlot
+      actions:
+      - MapAttestationCommittees
+      next_state: block_generate.tick_handling
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/pool.rs
+        function: compute_proposer_indices_for_epoch
+        lines:
+        - 272
+        - 303
+      method_calls:
+      - name: get_beacon_proposer_index_at_slot
+        normalized_method: ''
+        evidence: null
+      - name: proposer_indices.entry.or_insert
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: boundary
+  - id: block_generate.tick_handling
+    label: 'Tick Handling: On Propose tick, initialize slot for attestation pool;
+      on AggregateFourth, pack attestations'
+    category: time
+    transitions:
+    - guard: IsTickStartOfSlot
+      actions: []
+      next_state: block_generate.forkchoice_update_for_payload
+      evidence:
+        file: clock/src/lib.rs
+        function: block_proposal
+        lines:
+        - 129
+        - 131
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsHeadFromCurrentSlot
+      actions: []
+      next_state: block_generate.forkchoice_update_for_payload
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/manager.rs
+        function: on_tick
+        lines:
+        - 75
+        - 80
+      method_calls:
+      - name: pool.on_slot
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsTooLateForAttestationCreation
+      actions:
+      - QueueAggregateAttestationWithDelay
+      next_state: block_generate.forkchoice_update_for_payload
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/manager.rs
+        function: on_tick
+        lines:
+        - 87
+        - 98
+      method_calls:
+      - name: pack_proposable_attestations
+        normalized_method: ''
+        evidence: null
+      - name: has_registered_validators_proposing_in_slots
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: boundary
+  - id: block_generate.forkchoice_update_for_payload
+    label: 'Forkchoice Update: Send engine_forkchoiceUpdated with payload attributes
+      to EL via execution service message'
+    category: exec
+    transitions:
+    - guard: IsForkchoicePayloadAttributesPresent
+      actions:
+      - SendForkchoiceUpdateWithExecution
+      next_state: block_generate.await_payload_id
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: run
+        lines:
+        - 84
+        - 112
+      method_calls:
+      - name: notify_forkchoice_updated
+        normalized_method: ''
+        evidence: null
+      - name: controller.on_notified_fork_choice_update
+        normalized_method: ''
+        evidence: null
+      - name: sender.send
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsPreBellatrixBlock
+      actions: []
+      next_state: block_generate.build_block_body
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: get_local_execution_payload
+        lines:
+        - 1705
+        - 1714
+      method_calls:
+      - name: beacon_state.post_bellatrix
+        normalized_method: ''
+        evidence: null
+      - name: local_execution_payload_option
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsNilPayloadStatusResponse
+      actions: []
+      next_state: block_generate.payload_id_missing
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: run
+        lines:
+        - 93
+        - 97
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsExecutionPayloadInvalid
+      actions: []
+      next_state: block_generate.payload_id_missing
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 160
+        - 168
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsExecutionLayerSyncing
+      actions: []
+      next_state: block_generate.payload_id_missing
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 170
+        - 178
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: block_generate.await_payload_id
+    label: 'Await Payload ID: Wait for engine_forkchoiceUpdated response, forward
+      payload_id to block producer'
+    category: exec
+    transitions:
+    - guard: IsPayloadStatusValid
+      actions: []
+      next_state: block_generate.fetch_local_payload
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: run
+        lines:
+        - 104
+        - 112
+      method_calls:
+      - name: controller.on_notified_fork_choice_update
+        normalized_method: ''
+        evidence: null
+      - name: sender.send
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsNilPayloadStatusResponse
+      actions: []
+      next_state: block_generate.payload_id_missing
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 188
+        - 196
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsExecutionPayloadInvalid
+      actions: []
+      next_state: block_generate.payload_id_missing
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 160
+        - 168
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: block_generate.payload_id_missing
+    label: 'Payload ID Missing: payload_id not found in cache or EL returned none,
+      attempt fresh payload attributes'
+    category: error
+    transitions:
+    - guard: IsExecutionEnabled
+      actions:
+      - GetLocalPayloadFromEngine
+      next_state: block_generate.fetch_local_payload
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: local_execution_payload_result
+        lines:
+        - 1727
+        - 1740
+      method_calls:
+      - name: prepare_execution_payload_attributes
+        normalized_method: ''
+        evidence: null
+      - name: prepare_execution_payload
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+    - guard: IsNilPayloadStatusResponse
+      actions: []
+      next_state: block_generate.block_proposal_skipped
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: local_execution_payload_result
+        lines:
+        - 1742
+        - 1745
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: block_generate.fetch_local_payload
+    label: 'Fetch Local Payload: Call engine_getPayload via execution_engine with
+      cached or fresh payload_id'
+    category: exec
+    transitions:
+    - guard: IsPayloadStatusValid
+      actions:
+      - GetLocalPayloadFromEngine
+      next_state: block_generate.build_block_body
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: local_execution_payload_result
+        lines:
+        - 1749
+        - 1756
+      method_calls:
+      - name: execution_engine.get_execution_payload
+        normalized_method: ''
+        evidence: null
+      - name: payload_cache.cache_set
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsRpcErrorSyncRequest
+      actions:
+      - GetLocalPayloadFromEngine
+      next_state: block_generate.payload_fetch_retry
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: local_execution_payload_result
+        lines:
+        - 1757
+        - 1765
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsNilPayloadStatusResponse
+      actions: []
+      next_state: block_generate.block_proposal_skipped
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: local_execution_payload_result
+        lines:
+        - 1792
+        - 1797
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsRpcErrorSyncRequest
+      actions: []
+      next_state: block_generate.block_proposal_skipped
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: local_execution_payload_result
+        lines:
+        - 1798
+        - 1814
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: block_generate.payload_fetch_retry
+    label: 'Payload Fetch Retry: Cached payload_id failed, prepare fresh payload_id
+      and retry getPayload'
+    category: error
+    transitions:
+    - guard: IsExecutionEnabled
+      actions:
+      - GetLocalPayloadFromEngine
+      next_state: block_generate.build_block_body
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: local_execution_payload_result
+        lines:
+        - 1768
+        - 1791
+      method_calls:
+      - name: prepare_execution_payload_attributes
+        normalized_method: ''
+        evidence: null
+      - name: prepare_execution_payload
+        normalized_method: ''
+        evidence: null
+      - name: get_execution_payload
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+  - id: block_generate.build_block_body
+    label: 'Build Block Body: Assemble block body per fork phase — slashings, exits,
+      attestations, sync aggregate, BLS changes, blob KZG commitments'
+    category: block
+    transitions:
+    - guard: IsAttestationPhase0
+      actions:
+      - ApplyBlock
+      next_state: block_generate.attach_execution_payload
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: build_beacon_block_without_state_root
+        lines:
+        - 732
+        - 790
+      method_calls:
+      - name: prepare_proposer_slashings
+        normalized_method: ''
+        evidence: null
+      - name: prepare_voluntary_exits
+        normalized_method: ''
+        evidence: null
+      - name: prepare_attestations
+        normalized_method: ''
+        evidence: null
+      - name: prepare_attester_slashings
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsPostAltairState
+      actions:
+      - ProcessSyncAggregate
+      next_state: block_generate.attach_execution_payload
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: build_beacon_block_without_state_root
+        lines:
+        - 791
+        - 840
+      method_calls:
+      - name: prepare_sync_aggregate
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsCurrentSlotBeforeBellatrixForkEpoch
+      actions: []
+      next_state: block_generate.attach_execution_payload
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: build_beacon_block_without_state_root
+        lines:
+        - 841
+        - 870
+      method_calls:
+      - name: prepare_bls_to_execution_changes
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsForkDenebOrLater
+      actions: []
+      next_state: block_generate.attach_execution_payload
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: build_beacon_block_without_state_root
+        lines:
+        - 875
+        - 890
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsPostElectraForkEpoch
+      actions:
+      - AggregateAttestationBits
+      next_state: block_generate.attach_execution_payload
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: build_beacon_block_without_state_root
+        lines:
+        - 895
+        - 953
+      method_calls:
+      - name: convert_to_electra_attestation
+        normalized_method: ''
+        evidence: null
+      - name: compute_on_chain_aggregate
+        normalized_method: ''
+        evidence: null
+      - name: prepare_attester_slashings_electra
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: boundary
+  - id: block_generate.attach_execution_payload
+    label: 'Attach Execution Payload: Convert blinded block body to full block body
+      with execution payload from cache or builder'
+    category: block
+    transitions:
+    - guard: IsExecutionEnabled
+      actions: []
+      next_state: block_generate.blinded_block_check
+      evidence:
+        file: types/src/bellatrix/container_impls.rs
+        function: with_execution_payload
+        lines:
+        - 61
+        - 103
+      method_calls:
+      - name: with_execution_payload
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsPreBellatrixBlock
+      actions: []
+      next_state: block_generate.slashing_protection_check
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: block_generate.blinded_block_check
+    label: 'Blinded Block Check: Check if local payload available in cache; otherwise
+      use builder'
+    category: exec
+    transitions:
+    - guard: IsPayloadStatusValid
+      actions: []
+      next_state: block_generate.slashing_protection_check
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: publish_signed_blinded_block
+        lines:
+        - 496
+        - 511
+      method_calls:
+      - name: payload_cache.cache_get
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsNilPayloadStatusResponse
+      actions:
+      - SubmitBlindedBlockToBuilder
+      next_state: block_generate.builder_api_fallback
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: publish_signed_blinded_block
+        lines:
+        - 506
+        - 511
+      method_calls:
+      - name: publish_signed_blinded_block_using_builder
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+  - id: block_generate.builder_api_fallback
+    label: 'Builder API Fallback: No local payload cached, request execution payload
+      from builder'
+    category: exec
+    transitions:
+    - guard: IsPayloadStatusValid
+      actions:
+      - SubmitBlindedBlockToBuilder
+      next_state: block_generate.slashing_protection_check
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: publish_signed_blinded_block
+        lines:
+        - 508
+        - 511
+      method_calls:
+      - name: publish_signed_blinded_block_using_builder
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsRpcErrorSyncRequest
+      actions: []
+      next_state: block_generate.block_proposal_skipped
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: block_generate.slashing_protection_check
+    label: 'Slashing Protection: Validate block proposal against slashing database
+      before signing'
+    category: validator
+    transitions:
+    - guard: IsValidatorAlreadyExitedForSigning
+      actions: []
+      next_state: block_generate.block_proposal_skipped
+      evidence:
+        file: slashing_protection/src/lib.rs
+        function: validate_and_store_proposal
+        lines:
+        - 518
+        - 530
+      method_calls:
+      - name: validate_current_epoch
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+    - guard: IsDuplicateAggregatorIndexAndEpoch
+      actions: []
+      next_state: block_generate.block_proposal_skipped
+      evidence:
+        file: slashing_protection/src/lib.rs
+        function: validate_and_store_proposal
+        lines:
+        - 541
+        - 549
+      method_calls:
+      - name: find_proposal
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+    - guard: IsValidatorAlreadyExitedForSigning
+      actions: []
+      next_state: block_generate.block_proposal_skipped
+      evidence:
+        file: slashing_protection/src/lib.rs
+        function: validate_and_store_proposal
+        lines:
+        - 552
+        - 557
+      method_calls:
+      - name: find_min_slot
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+    - guard: IsProposerSignatureValid
+      actions: []
+      next_state: block_generate.sign_and_broadcast
+      evidence:
+        file: slashing_protection/src/lib.rs
+        function: validate_and_store_proposal
+        lines:
+        - 559
+        - 567
+      method_calls:
+      - name: store_proposal
+        normalized_method: ''
+        evidence: null
+      - name: transaction.commit
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+  - id: block_generate.sign_and_broadcast
+    label: 'Sign and Broadcast: Sign block, publish via gossip, attach blob KZG commitments
+      and data column sidecars'
+    category: network
+    transitions:
+    - guard: IsForkDenebOrLater
+      actions:
+      - PublishBeaconBlockWithGossipChecks
+      next_state: block_generate.blob_sidecar_handling
+      evidence:
+        file: validator/src/validator.rs
+        function: propose
+        lines:
+        - 773
+        - 820
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsGossipStarted
+      actions:
+      - PublishBeaconBlockWithGossipChecks
+      next_state: block_generate.complete
+      evidence:
+        file: validator/src/validator.rs
+        function: propose
+        lines:
+        - 773
+        - 790
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: block_generate.blob_sidecar_handling
+    label: 'Blob Sidecar / Data Column Handling: Compute KZG proofs, convert to cells,
+      publish blob or data column sidecars'
+    category: block
+    transitions:
+    - guard: IsForkDenebOrLater
+      actions:
+      - SpawnDataColumnSidecarReconstruction
+      next_state: block_generate.complete
+      evidence:
+        file: validator/src/validator.rs
+        function: propose
+        lines:
+        - 806
+        - 820
+      method_calls:
+      - name: try_convert_to_cells_and_kzg_proofs
+        normalized_method: ''
+        evidence: null
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsGossipStarted
+      actions: []
+      next_state: block_generate.complete
+      evidence:
+        file: validator/src/validator.rs
+        function: propose
+        lines:
+        - 773
+        - 790
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: block_generate.block_proposal_skipped
+    label: 'Block Proposal Skipped: Slot missed due to error, invalid proposal, missing
+      payload, or slashing rejection'
+    category: error
+    transitions: []
+  - id: block_generate.complete
+    label: 'Block Proposal Complete: Block signed and broadcast with sidecars'
+    category: network
+    transitions: []
+- id: aggregate
+  name: Aggregate
+  description: 'Aggregator role: VRF-based selection proof, subnet subscription, collect
+    and aggregate individual attestations, compute AggregateAndProof, sign, publish
+    to beacon_aggregate_and_proof gossip topic. Also handles gossip/API aggregate
+    validation, delayed aggregate retry, and attestation packing for block proposal.'
+  mode: event_driven
+  initial_state: aggregate.select_aggregators
+  states:
+  - id: aggregate.select_aggregators
+    label: Compute committee members and sign selection proofs
+    category: validation
+    transitions:
+    - guard: IsCurrentSlotOrActiveValidatorsEmpty
+      actions: []
+      next_state: aggregate.no_aggregators
+      evidence:
+        file: validator/src/own_beacon_committee_members.rs
+        function: compute_members_at_slot
+        lines:
+        - 140
+        - 145
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsPostElectraForkEpoch
+      actions:
+      - MapAttestationCommittees
+      next_state: aggregate.check_is_aggregator
+      evidence:
+        file: validator/src/own_beacon_committee_members.rs
+        function: compute_members_at_slot
+        lines:
+        - 177
+        - 223
+      method_calls:
+      - name: sign_triples_without_slashing_protection
+        normalized_method: ''
+        evidence:
+          file: validator/src/own_beacon_committee_members.rs
+          function: compute_members_at_slot
+          lines:
+          - 177
+          - 182
+      - name: is_aggregator
+        normalized_method: ''
+        evidence:
+          file: validator/src/own_beacon_committee_members.rs
+          function: compute_members_at_slot
+          lines:
+          - 193
+          - 200
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.no_aggregators
+    label: No own validators in committees — skip aggregation
+    category: mode
+    transitions: []
+  - id: aggregate.check_is_aggregator
+    label: Check VRF selection proof — is this validator an aggregator?
+    category: validation
+    transitions:
+    - guard: IsValidatorNotYetActivated
+      actions: []
+      next_state: aggregate.not_aggregator
+      evidence:
+        file: validator/src/own_beacon_committee_members.rs
+        function: compute_members_at_slot
+        lines:
+        - 207
+        - 220
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.is_aggregator
+      evidence:
+        file: validator/src/own_beacon_committee_members.rs
+        function: compute_members_at_slot
+        lines:
+        - 207
+        - 223
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.not_aggregator
+    label: Validator not selected as aggregator — skip aggregation duties
+    category: mode
+    transitions: []
+  - id: aggregate.is_aggregator
+    label: Validator is selected as aggregator for this committee and slot
+    category: validation
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions:
+      - PublishAttestation
+      next_state: aggregate.subscribe_subnet
+      evidence:
+        file: validator/src/validator.rs
+        function: attest_and_start_aggregating
+        lines:
+        - 1121
+        - 1180
+      method_calls:
+      - name: on_singular_attestation
+        normalized_method: ProcessAttestationInProtoArray
+        evidence:
+          file: validator/src/validator.rs
+          function: attest_and_start_aggregating
+          lines:
+          - 1145
+          - 1150
+      - name: insert_attestation
+        normalized_method: ''
+        evidence:
+          file: validator/src/validator.rs
+          function: attest_and_start_aggregating
+          lines:
+          - 1165
+          - 1175
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsTooLateForAttestationCreation
+      actions: []
+      next_state: aggregate.aggregation_skipped
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: aggregate.subscribe_subnet
+    label: Subscribe to committee attestation subnet for aggregation
+    category: network
+    transitions:
+    - guard: IsSlotWithinAttestationPropagationRange
+      actions: []
+      next_state: aggregate.collect_attestations
+      evidence:
+        file: p2p/src/attestation_subnets.rs
+        function: update_states
+        lines:
+        - 213
+        - 275
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsProposerSignatureValid
+      actions: []
+      next_state: aggregate.collect_attestations
+      evidence:
+        file: p2p/src/subnet_service.rs
+        function: update_beacon_committee_subscriptions
+        lines:
+        - 139
+        - 163
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: aggregate.collect_attestations
+    label: Collect singular attestations into aggregation pool — own and gossip
+    category: state
+    transitions:
+    - guard: IsAttestationNotAggregated
+      actions:
+      - AggregateAttestationBits
+      next_state: aggregate.insert_attestation
+      evidence:
+        file: validator/src/validator.rs
+        function: attest_and_start_aggregating
+        lines:
+        - 1145
+        - 1180
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.insert_attestation
+    label: Insert attestation into pool — singular creates new aggregate, non-singular
+      merges
+    category: state
+    transitions:
+    - guard: IsAttestationNotAggregated
+      actions: []
+      next_state: aggregate.aggregate_singular_into_new_aggregate
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 230
+        - 255
+      method_calls:
+      - name: aggregate_in_committee
+        normalized_method: ''
+        evidence:
+          file: operation_pools/src/attestation_agg_pool/tasks.rs
+          function: run
+          lines:
+          - 235
+          - 240
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAttestationAggregationBitsDisjoint
+      actions:
+      - AggregateAttestationBits
+      next_state: aggregate.aggregate_into_existing
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 255
+        - 268
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.aggregate_singular_into_new_aggregate
+    label: Singular attestation creates new aggregate entry — fold in existing singulars
+    category: validation
+    transitions:
+    - guard: IsAttestationAggregationBitsDisjoint
+      actions:
+      - AggregateAttestationBits
+      next_state: aggregate.aggregate_into_pool
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 240
+        - 255
+      method_calls:
+      - name: aggregate_attestation
+        normalized_method: AggregateAttestationBits
+        evidence:
+          file: operation_pools/src/attestation_agg_pool/tasks.rs
+          function: aggregate_attestation
+          lines:
+          - 346
+          - 361
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.aggregate_into_existing
+    label: Non-singular attestation merged into existing aggregates in pool
+    category: validation
+    transitions:
+    - guard: IsAttestationAggregationBitsDisjoint
+      actions:
+      - AggregateAttestationBits
+      next_state: aggregate.aggregate_into_pool
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 255
+        - 268
+      method_calls:
+      - name: aggregate_attestation
+        normalized_method: AggregateAttestationBits
+        evidence:
+          file: operation_pools/src/attestation_agg_pool/tasks.rs
+          function: aggregate_attestation
+          lines:
+          - 346
+          - 361
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.aggregate_into_pool
+    label: Aggregate BLS signatures in place — merge bits if disjoint
+    category: validation
+    transitions:
+    - guard: IsAttestationAggregationBitsDisjoint
+      actions:
+      - AggregateAttestationBits
+      next_state: aggregate.wait_for_aggregation_slot
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: aggregate_attestation
+        lines:
+        - 346
+        - 361
+      method_calls:
+      - name: aggregate_in_place
+        normalized_method: AggregateAttestationBits
+        evidence:
+          file: bls/bls-blst/src/signature.rs
+          function: aggregate_in_place
+          lines:
+          - 65
+          - 70
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.wait_for_aggregation_slot
+    label: Wait until 2/3 into slot (8s) for aggregation deadline
+    category: time
+    transitions:
+    - guard: IsSlotWithinAttestationPropagationRange
+      actions: []
+      next_state: aggregate.fetch_best_aggregate
+      evidence:
+        file: clock/src/lib.rs
+        function: delay
+        lines:
+        - 185
+        - 200
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsTooLateForAttestationCreation
+      actions: []
+      next_state: aggregate.aggregation_skipped
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: aggregate.aggregation_skipped
+    label: Aggregation skipped — deadline missed or head not validated
+    category: mode
+    transitions: []
+  - id: aggregate.publish_aggregates_entry
+    label: Validator duty event triggers publish_aggregates_and_proofs
+    category: validator
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.wait_for_fully_validated_head
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_aggregates_and_proofs
+        lines:
+        - 1281
+        - 1295
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.wait_for_fully_validated_head
+    label: Wait for chain head to be fully validated by execution engine
+    category: exec
+    transitions:
+    - guard: IsExecutionLayerSyncing
+      actions: []
+      next_state: aggregate.aggregation_skipped
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_aggregates_and_proofs
+        lines:
+        - 1281
+        - 1290
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsExecutionPayloadValid
+      actions: []
+      next_state: aggregate.fetch_best_aggregate
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_aggregates_and_proofs
+        lines:
+        - 1281
+        - 1295
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.fetch_best_aggregate
+    label: Fetch best aggregate attestation from pool for each attestation data
+    category: state
+    transitions:
+    - guard: IsBlockAlreadyAvailable
+      actions: []
+      next_state: aggregate.check_aggregator_bit
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_aggregates_and_proofs
+        lines:
+        - 1281
+        - 1320
+      method_calls:
+      - name: best_aggregate_attestation
+        normalized_method: ''
+        evidence:
+          file: operation_pools/src/attestation_agg_pool/manager.rs
+          function: best_aggregate_attestation
+          lines:
+          - 105
+          - 110
+      scenario_ids: []
+      transition_type: normal
+    - guard: HasNoPendingDeposits
+      actions: []
+      next_state: aggregate.no_aggregate_available
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/manager.rs
+        function: best_aggregate_attestation
+        lines:
+        - 105
+        - 110
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.no_aggregate_available
+    label: No aggregate available for this attestation data — skip publishing
+    category: mode
+    transitions: []
+  - id: aggregate.check_aggregator_bit
+    label: Check if aggregator's bit is set in the aggregate — skip if not
+    category: validation
+    transitions:
+    - guard: IsAttestationBitfieldEmpty
+      actions: []
+      next_state: aggregate.skip_aggregator_not_in_bits
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_aggregates_and_proofs
+        lines:
+        - 1300
+        - 1320
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.build_aggregate_and_proof
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_aggregates_and_proofs
+        lines:
+        - 1305
+        - 1320
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.skip_aggregator_not_in_bits
+    label: Aggregator bit not set in aggregate — skip this aggregator
+    category: validation
+    transitions: []
+  - id: aggregate.build_aggregate_and_proof
+    label: Build AggregateAndProof with selection proof and aggregator index — phase0
+      or electra
+    category: block
+    transitions:
+    - guard: IsAttestationPhase0
+      actions: []
+      next_state: aggregate.p2p_publish_dispatch
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_aggregates_and_proofs
+        lines:
+        - 1325
+        - 1360
+      method_calls: []
+      scenario_ids: []
+      transition_type: fork
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.p2p_publish_dispatch
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_aggregates_and_proofs
+        lines:
+        - 1335
+        - 1360
+      method_calls: []
+      scenario_ids: []
+      transition_type: fork
+  - id: aggregate.p2p_publish_dispatch
+    label: ValidatorToP2p message dispatched in network event loop to publish_aggregate_and_proof
+    category: network
+    transitions:
+    - guard: IsProposerSignatureValid
+      actions: []
+      next_state: aggregate.check_empty_aggregate
+      evidence:
+        file: p2p/src/network.rs
+        function: run
+        lines:
+        - 284
+        - 300
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.check_empty_aggregate
+    label: Check aggregate has participants before publishing — reject empty
+    category: network
+    transitions:
+    - guard: IsAttestationBitfieldEmpty
+      actions: []
+      next_state: aggregate.reject_empty_aggregate
+      evidence:
+        file: p2p/src/network.rs
+        function: publish_aggregate_and_proof
+        lines:
+        - 819
+        - 830
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsProposerSignatureValid
+      actions:
+      - PublishAttestation
+      next_state: aggregate.published
+      evidence:
+        file: p2p/src/network.rs
+        function: publish_aggregate_and_proof
+        lines:
+        - 830
+        - 839
+      method_calls:
+      - name: publish
+        normalized_method: PublishAttestation
+        evidence:
+          file: p2p/src/network.rs
+          function: publish_aggregate_and_proof
+          lines:
+          - 835
+          - 839
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.reject_empty_aggregate
+    label: Reject aggregate with zero participants — log error and return
+    category: error
+    transitions: []
+  - id: aggregate.published
+    label: Aggregate and proof published to gossip network
+    category: network
+    transitions: []
+  - id: aggregate.validate_gossip_aggregate
+    label: Validate incoming gossip aggregate and proof — check aggregator selection,
+      signature, apply to fork choice
+    category: validation
+    transitions:
+    - guard: IsAggregateAndProofSignatureInvalid
+      actions:
+      - PropagateValidationResultReject
+      next_state: aggregate.aggregate_rejected
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_aggregate_and_proof
+        lines:
+        - 956
+        - 1124
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsPostElectraForkEpoch
+      actions:
+      - ProcessAttestationInProtoArray
+      next_state: aggregate.aggregate_accepted
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_aggregate_and_proof
+        lines:
+        - 956
+        - 1124
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAttestationSlotBeforeCurrentSlot
+      actions:
+      - QueueAggregateAttestationWithDelay
+      next_state: aggregate.delayed_until_slot
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: delay_aggregate_and_proof_until_slot
+        lines:
+        - 2747
+        - 2772
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.aggregate_rejected
+    label: Aggregate and proof rejected — AggregatorNotInCommittee or signature invalid,
+      send reject to p2p
+    category: error
+    transitions: []
+  - id: aggregate.aggregate_accepted
+    label: Aggregate and proof accepted — applied to fork choice via ProcessAttestationInProtoArray
+    category: state
+    transitions: []
+  - id: aggregate.delayed_until_slot
+    label: Aggregate delayed until its slot arrives in fork choice — stored in delayed_until_slot
+      map
+    category: time
+    transitions:
+    - guard: IsSlotWithinAttestationPropagationRange
+      actions:
+      - RetryDelayedAttestation
+      next_state: aggregate.validate_gossip_aggregate
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: delay_aggregate_and_proof_until_slot
+        lines:
+        - 2747
+        - 2772
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsAttestationSlotBeforeCurrentSlot
+      actions: []
+      next_state: aggregate.validate_gossip_aggregate
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: take_delayed_until_slot
+        lines:
+        - 2908
+        - 2917
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.attestation_verifier_queue
+    label: Attestation verifier collects aggregates and sends batch results to controller
+    category: validation
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.batch_verify_aggregates
+      evidence:
+        file: attestation_verifier/src/attestation_verifier.rs
+        function: run
+        lines:
+        - 101
+        - 170
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.batch_verify_aggregates
+    label: Controller dispatches aggregate and proof batch results to mutator
+    category: validation
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.validate_gossip_aggregate
+      evidence:
+        file: fork_choice_control/src/controller.rs
+        function: on_aggregate_and_proof_batch
+        lines:
+        - 519
+        - 529
+      method_calls:
+      - name: send
+        normalized_method: ''
+        evidence:
+          file: fork_choice_control/src/controller.rs
+          function: on_aggregate_and_proof_batch
+          lines:
+          - 524
+          - 528
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAggregateAndProofSignatureInvalid
+      actions: []
+      next_state: aggregate.aggregate_rejected
+      evidence:
+        file: fork_choice_control/src/controller.rs
+        function: on_aggregate_and_proof_batch
+        lines:
+        - 519
+        - 529
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: aggregate.api_entry_v1
+    label: REST API v1 entry point for submitting aggregate and proofs
+    category: validation
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.validate_api_aggregate
+      evidence:
+        file: http_api/src/standard.rs
+        function: validator_publish_aggregate_and_proofs_v1
+        lines:
+        - 3178
+        - 3187
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.validate_api_aggregate
+    label: Validate aggregate submitted via REST API — send to controller for on_api_aggregate_and_proof
+    category: validation
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions:
+      - ProcessAttestationInProtoArray
+      next_state: aggregate.api_check_validation_outcome
+      evidence:
+        file: http_api/src/standard.rs
+        function: validator_publish_aggregate_and_proofs
+        lines:
+        - 3208
+        - 3255
+      method_calls:
+      - name: on_api_aggregate_and_proof
+        normalized_method: ''
+        evidence:
+          file: http_api/src/standard.rs
+          function: validator_publish_aggregate_and_proofs
+          lines:
+          - 3220
+          - 3230
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAggregateAndProofSignatureInvalid
+      actions: []
+      next_state: aggregate.api_aggregate_rejected
+      evidence:
+        file: http_api/src/standard.rs
+        function: validator_publish_aggregate_and_proofs
+        lines:
+        - 3208
+        - 3255
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: aggregate.api_check_validation_outcome
+    label: Check validation outcome — publish accepted aggregates, collect failures
+    category: validation
+    transitions:
+    - guard: IsProposerSignatureValid
+      actions:
+      - PublishAttestation
+      next_state: aggregate.published
+      evidence:
+        file: http_api/src/standard.rs
+        function: validator_publish_aggregate_and_proofs
+        lines:
+        - 3238
+        - 3248
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.api_aggregate_rejected
+    label: API aggregate rejected — return error to caller with indexed failures
+    category: error
+    transitions: []
+  - id: aggregate.attestation_packer_select
+    label: Select max-cover attestations using integer programming or greedy fallback
+    category: validation
+    transitions:
+    - guard: IsBatchBlocksEmpty
+      actions: []
+      next_state: aggregate.no_optimal_attestations
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 45
+        - 81
+      method_calls:
+      - name: best_proposable_attestations
+        normalized_method: ''
+        evidence:
+          file: operation_pools/src/attestation_agg_pool/tasks.rs
+          function: run
+          lines:
+          - 50
+          - 55
+      scenario_ids: []
+      transition_type: normal
+    - guard: HasEmptyTodo
+      actions: []
+      next_state: aggregate.packed_attestations
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 55
+        - 81
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAttestationNotAggregated
+      actions: []
+      next_state: aggregate.greedy_packing_fallback
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/attestation_packer.rs
+        function: select_max_cover_attestation_integer_programming
+        lines:
+        - 400
+        - 533
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.no_optimal_attestations
+    label: No optimal attestations available — fall back to greedy packing
+    category: mode
+    transitions:
+    - guard: HasEmptyTodo
+      actions: []
+      next_state: aggregate.greedy_packing_fallback
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 60
+        - 81
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.greedy_packing_fallback
+    label: Greedy attestation packing fallback when integer programming yields no
+      results
+    category: validation
+    transitions:
+    - guard: HasEmptyTodo
+      actions: []
+      next_state: aggregate.packed_attestations
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 65
+        - 81
+      method_calls:
+      - name: pack_attestations_greedily
+        normalized_method: ''
+        evidence:
+          file: operation_pools/src/attestation_agg_pool/tasks.rs
+          function: run
+          lines:
+          - 70
+          - 81
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.packed_attestations
+    label: Packed attestations ready for block proposal
+    category: state
+    transitions: []
+  - id: aggregate.subnet_on_slot
+    label: Prune old subscriptions and update subnet states on slot tick
+    category: time
+    transitions:
+    - guard: IsTickStartOfSlot
+      actions:
+      - DiscardOldSyncCommitteeSubscriptions
+      next_state: aggregate.collect_attestations
+      evidence:
+        file: p2p/src/subnet_service.rs
+        function: on_slot
+        lines:
+        - 105
+        - 128
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsEpochBoundarySlot
+      actions: []
+      next_state: aggregate.collect_attestations
+      evidence:
+        file: p2p/src/beacon_committee_subscriptions.rs
+        function: update
+        lines:
+        - 44
+        - 58
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: aggregate.validate_singular_attestation
+    label: Validate singular attestation from gossip or own before insertion into
+      pool
+    category: validation
+    transitions:
+    - guard: IsAttestationSlotOutsideInclusionRange
+      actions: []
+      next_state: aggregate.attestation_ignored
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: validate_attestation
+        lines:
+        - 1420
+        - 1450
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.insert_attestation
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: validate_attestation
+        lines:
+        - 1500
+        - 1569
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAttestationNotAggregated
+      actions: []
+      next_state: aggregate.attestation_ignored
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: validate_attestation
+        lines:
+        - 1425
+        - 1440
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.attestation_ignored
+    label: Attestation ignored — subnet mismatch or slot out of range
+    category: error
+    transitions: []
+  - id: aggregate.subnet_id_compute
+    label: Compute subnet ID for attestation publication
+    category: validation
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.subscribe_subnet
+      evidence:
+        file: validator/src/slot_head.rs
+        function: subnet_id
+        lines:
+        - 92
+        - 97
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.sync_committee_selection
+    label: Compute sync committee selection proofs for sync subcommittee aggregation
+    category: committee
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.is_aggregator
+      evidence:
+        file: validator/src/slot_head.rs
+        function: sync_committee_selection_proofs
+        lines:
+        - 148
+        - 180
+      method_calls:
+      - name: is_sync_committee_aggregator
+        normalized_method: ''
+        evidence:
+          file: validator/src/slot_head.rs
+          function: sync_committee_selection_proofs
+          lines:
+          - 168
+          - 173
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.clock_delay
+    label: Clock computes delay duration until target slot tick for aggregation timing
+    category: time
+    transitions:
+    - guard: IsSlotWithinAttestationPropagationRange
+      actions: []
+      next_state: aggregate.wait_for_aggregation_slot
+      evidence:
+        file: clock/src/lib.rs
+        function: delay
+        lines:
+        - 185
+        - 200
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: aggregate.sync_committee_subnet_update
+    label: Update sync committee subnet subscriptions on epoch rotation
+    category: committee
+    transitions:
+    - guard: IsSyncCommitteePeriodBoundaryNotReached
+      actions: []
+      next_state: aggregate.collect_attestations
+      evidence:
+        file: p2p/src/sync_committee_subnets.rs
+        function: update
+        lines:
+        - 81
+        - 111
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: aggregate.on_slot_tick
+    label: Fork choice on_slot triggers start-of-slot tick for delayed aggregate processing
+    category: time
+    transitions:
+    - guard: IsTickStartOfSlot
+      actions: []
+      next_state: aggregate.delayed_until_slot
+      evidence:
+        file: fork_choice_control/src/specialized.rs
+        function: on_slot
+        lines:
+        - 65
+        - 67
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: aggregate.discarded_old_validators
+    label: Prune old registered validators at epoch boundary
+    category: validator
+    transitions:
+    - guard: IsEpochBoundarySlot
+      actions: []
+      next_state: aggregate.select_aggregators
+      evidence:
+        file: validator/src/validator.rs
+        function: discard_old_registered_validators
+        lines:
+        - 1975
+        - 1981
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: aggregate.liveness_prune
+    label: Prune liveness tracker validators at epoch boundary
+    category: state
+    transitions:
+    - guard: IsEpochBoundarySlot
+      actions: []
+      next_state: aggregate.select_aggregators
+      evidence:
+        file: liveness_tracker/src/lib.rs
+        function: prune
+        lines:
+        - 213
+        - 217
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: aggregate.own_aggregators_filter
+    label: Filter own members to find validators selected as aggregators
+    category: validator
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.publish_aggregates_entry
+      evidence:
+        file: validator/src/validator.rs
+        function: attest_and_start_aggregating
+        lines:
+        - 1180
+        - 1269
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.aggregate_in_committee_check
+    label: Check if attestation pool already has aggregate for this committee
+    category: state
+    transitions:
+    - guard: HasEmptyTodo
+      actions: []
+      next_state: aggregate.collect_attestations
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 235
+        - 240
+      method_calls:
+      - name: aggregate_in_committee
+        normalized_method: ''
+        evidence:
+          file: operation_pools/src/attestation_agg_pool/tasks.rs
+          function: run
+          lines:
+          - 236
+          - 239
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAttestationNotAggregated
+      actions: []
+      next_state: aggregate.aggregate_singular_into_new_aggregate
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 241
+        - 255
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.aggregate_non_singular_into_existing
+    label: Non-singular attestation merged into existing aggregate via aggregate_attestation
+    category: validation
+    transitions:
+    - guard: IsAttestationAggregationBitsDisjoint
+      actions:
+      - AggregateAttestationBits
+      next_state: aggregate.aggregate_into_pool
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 260
+        - 268
+      method_calls:
+      - name: aggregate_attestation
+        normalized_method: AggregateAttestationBits
+        evidence:
+          file: operation_pools/src/attestation_agg_pool/tasks.rs
+          function: aggregate_attestation
+          lines:
+          - 346
+          - 361
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.singular_attestation_tracking
+    label: Track attestation vote for validator statistics when attester index is
+      present
+    category: validator
+    transitions:
+    - guard: IsPostElectraForkEpoch
+      actions: []
+      next_state: aggregate.aggregate_in_committee_check
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 230
+        - 240
+      method_calls:
+      - name: track_attestation_vote
+        normalized_method: ''
+        evidence:
+          file: operation_pools/src/attestation_agg_pool/tasks.rs
+          function: run
+          lines:
+          - 235
+          - 240
+      scenario_ids: []
+      transition_type: normal
+  - id: aggregate.add_data_root_to_data_entry
+    label: Add attestation data root to pool data entry and store singular attestation
+    category: state
+    transitions:
+    - guard: IsAttestationNotAggregated
+      actions: []
+      next_state: aggregate.wait_for_aggregation_slot
+      evidence:
+        file: operation_pools/src/attestation_agg_pool/tasks.rs
+        function: run
+        lines:
+        - 268
+        - 268
+      method_calls:
+      - name: add_data_root_to_data_entry
+        normalized_method: ''
+        evidence:
+          file: operation_pools/src/attestation_agg_pool/tasks.rs
+          function: run
+          lines:
+          - 263
+          - 265
+      scenario_ids: []
+      transition_type: normal
+- id: execute_layer_relation
+  name: Execute Layer Relation
+  description: 'CL↔EL interaction via Engine API: capability exchange, engine_newPayload
+    validation (VALID/INVALID/SYNCING), engine_forkchoiceUpdated notifications, optimistic
+    sync, INVALID payload cascade with descendant invalidation, and payload building
+    for proposer duty.'
+  mode: state_machine
+  initial_state: execute_layer_relation.capability_exchange
+  states:
+  - id: execute_layer_relation.capability_exchange
+    label: Capability Exchange
+    category: mode
+    transitions:
+    - guard: IsExecutionEnabled
+      actions:
+      - SpawnExchangeCapabilitiesAndVersionsTask
+      next_state: execute_layer_relation.capability_exchange
+      evidence:
+        file: eth1_api/src/tasks.rs
+        function: exchange_capabilities_and_versions
+        lines:
+        - 36
+        - 87
+      method_calls:
+      - name: spawn_exchange_capabilities_and_versions_task
+        normalized_method: SpawnExchangeCapabilitiesAndVersionsTask
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsApiNon200Response
+      actions:
+      - SpawnExchangeCapabilitiesAndVersionsTask
+      next_state: execute_layer_relation.capability_exchange
+      evidence:
+        file: eth1_api/src/tasks.rs
+        function: exchange_capabilities_and_versions
+        lines:
+        - 68
+        - 80
+      method_calls:
+      - name: on_error_response
+        normalized_method: SpawnExchangeCapabilitiesAndVersionsTask
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+    - guard: IsExecutionEnabled
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: run
+        lines:
+        - 39
+        - 55
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: execute_layer_relation.idle
+    label: Idle — Awaiting Block or Tick
+    category: mode
+    transitions:
+    - guard: IsBlockImportSuccessful
+      actions:
+      - NotifyNewPayload
+      next_state: execute_layer_relation.new_payload_request
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: run
+        lines:
+        - 108
+        - 128
+      method_calls:
+      - name: notify_new_payload
+        normalized_method: NotifyNewPayload
+        evidence: null
+      - name: on_notified_new_payload
+        normalized_method: NotifyNewPayload
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsHeadBlockTimely
+      actions:
+      - SendForkchoiceUpdateWithExecution
+      next_state: execute_layer_relation.forkchoice_updated_request
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 2586
+        - 2609
+      method_calls:
+      - name: notify_forkchoice_updated
+        normalized_method: SendForkchoiceUpdateWithExecution
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsAttestationDeadlineReached
+      actions:
+      - GetLocalPayloadFromEngine
+      next_state: execute_layer_relation.payload_building
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_tick
+        lines:
+        - 401
+        - 564
+      method_calls:
+      - name: prepare_execution_payload_for_next_slot
+        normalized_method: GetLocalPayloadFromEngine
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsContextCancelled
+      actions:
+      - AbortRequest
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: run
+        lines:
+        - 39
+        - 142
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsPostAltairState
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 2590
+        - 2593
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+  - id: execute_layer_relation.new_payload_request
+    label: engine_newPayload Request
+    category: network
+    transitions:
+    - guard: IsCurrentSlotBeforeBellatrixForkEpoch
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsForkDenebOrLater
+      actions:
+      - VerifyVersionedHashes
+      - NotifyNewPayload
+      next_state: execute_layer_relation.payload_validation
+      evidence:
+        file: eth1_api/src/eth1_api.rs
+        function: new_payload
+        lines:
+        - 314
+        - 352
+      method_calls:
+      - name: execute
+        normalized_method: NotifyNewPayload
+        evidence: null
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsExecutionEnabled
+      actions:
+      - NotifyNewPayload
+      next_state: execute_layer_relation.payload_validation
+      evidence:
+        file: eth1_api/src/eth1_api.rs
+        function: new_payload
+        lines:
+        - 276
+        - 310
+      method_calls:
+      - name: execute
+        normalized_method: NotifyNewPayload
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsContextCancelled
+      actions:
+      - AbortRequest
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: run
+        lines:
+        - 39
+        - 142
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: execute_layer_relation.payload_validation
+    label: Payload Status Processing
+    category: exec
+    transitions:
+    - guard: IsExecutionPayloadValid
+      actions: []
+      next_state: execute_layer_relation.payload_accept
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: run
+        lines:
+        - 108
+        - 120
+      method_calls:
+      - name: on_notified_new_payload
+        normalized_method: NotifyNewPayload
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsExecutionPayloadInvalid
+      actions:
+      - HandleInvalidExecutionError
+      next_state: execute_layer_relation.invalid_cascade
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: run
+        lines:
+        - 108
+        - 120
+      method_calls:
+      - name: on_notified_new_payload
+        normalized_method: HandleInvalidExecutionError
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+    - guard: IsExecutionLayerSyncing
+      actions: []
+      next_state: execute_layer_relation.optimistic_sync
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: run
+        lines:
+        - 108
+        - 120
+      method_calls:
+      - name: on_notified_new_payload
+        normalized_method: NotifyNewPayload
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsNilPayloadStatusResponse
+      actions:
+      - ThrowErrorNilPayloadStatus
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: run
+        lines:
+        - 108
+        - 120
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+  - id: execute_layer_relation.payload_accept
+    label: Payload Accepted — Update Chain Status
+    category: exec
+    transitions:
+    - guard: IsPayloadStatusValid
+      actions:
+      - DeterminePayloadVerificationStatus
+      - PropagateExecutionPayloadValidationByIndex
+      next_state: execute_layer_relation.update_store_snapshot
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_notified_new_payload
+        lines:
+        - 1906
+        - 1984
+      method_calls:
+      - name: update_store_snapshot
+        normalized_method: PropagateExecutionPayloadValidationByIndex
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsOptimisticBlock
+      actions:
+      - DelayPayloadStatusUntilBlock
+      next_state: execute_layer_relation.delayed_payload
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_notified_new_payload
+        lines:
+        - 1906
+        - 1920
+      method_calls:
+      - name: delayed_until_payload.entry
+        normalized_method: DelayPayloadStatusUntilBlock
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+  - id: execute_layer_relation.update_store_snapshot
+    label: Update Store Snapshot and Head
+    category: state
+    transitions:
+    - guard: IsBlockAtHead
+      actions:
+      - UpdateHead
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_notified_new_payload
+        lines:
+        - 1940
+        - 1984
+      method_calls:
+      - name: handle_potential_head_change
+        normalized_method: UpdateHead
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsNotNewHead
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_notified_new_payload
+        lines:
+        - 1940
+        - 1984
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: execute_layer_relation.invalid_cascade
+    label: INVALID — Cascade Invalidation
+    category: error
+    transitions:
+    - guard: IsNilHeadBlock
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: invalidate_block_and_descendant_payloads
+        lines:
+        - 3639
+        - 3664
+      method_calls:
+      - name: invalidate_block_and_descendant_payloads
+        normalized_method: ProcessInvalidExecutionPayload
+        evidence: null
+      - name: update_head_segment_id
+        normalized_method: UpdateHead
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+    - guard: IsPayloadBlockHashMismatch
+      actions:
+      - SetBlockDescendantPayloadStatuses
+      next_state: execute_layer_relation.delayed_payload
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: update_chain_payload_statuses
+        lines:
+        - 3666
+        - 3709
+      method_calls:
+      - name: set_block_descendant_payload_statuses
+        normalized_method: SetBlockDescendantPayloadStatuses
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+    - guard: IsExecutionPayloadInvalid
+      actions: []
+      next_state: execute_layer_relation.payload_accept
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: update_chain_payload_statuses
+        lines:
+        - 3666
+        - 3709
+      method_calls:
+      - name: update_head_segment_id
+        normalized_method: UpdateHead
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+  - id: execute_layer_relation.optimistic_sync
+    label: Optimistic Sync — EL Syncing
+    category: mode
+    transitions:
+    - guard: IsOptimisticBlock
+      actions:
+      - DeterminePayloadVerificationStatus
+      next_state: execute_layer_relation.update_store_snapshot
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsOptimisticTransitionBlockFinalized
+      actions:
+      - VerifyFinalizedTransitionBlock
+      next_state: execute_layer_relation.idle
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsExecutionLayerSyncing
+      actions: []
+      next_state: execute_layer_relation.optimistic_sync
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 178
+        - 189
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsExecutionEnabled
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: execute_layer_relation.delayed_payload
+    label: Delayed Payload — Awaiting Parent Block
+    category: state
+    transitions:
+    - guard: IsParentBlockInChainForAncestorSearch
+      actions: []
+      next_state: execute_layer_relation.payload_accept
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: update_chain_payload_statuses
+        lines:
+        - 3666
+        - 3709
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsOptimisticTransitionBlockFinalized
+      actions:
+      - LoadOptimisticTransitionBlocksFromStore
+      next_state: execute_layer_relation.idle
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+  - id: execute_layer_relation.forkchoice_updated_request
+    label: engine_forkchoiceUpdated Request
+    category: network
+    transitions:
+    - guard: IsForkchoiceStateHeadBlockHashZero
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: finalized_execution_payload_hash
+        lines:
+        - 993
+        - 999
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsForkchoicePayloadAttributesPresent
+      actions:
+      - GetLocalPayloadFromEngine
+      next_state: execute_layer_relation.payload_building
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 144
+        - 196
+      method_calls:
+      - name: forkchoice_updated
+        normalized_method: GetLocalPayloadFromEngine
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsExecutionLayerSyncing
+      actions: []
+      next_state: execute_layer_relation.optimistic_sync
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 178
+        - 189
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsExecutionPayloadInvalid
+      actions:
+      - ProcessInvalidExecutionPayload
+      next_state: execute_layer_relation.invalid_cascade
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 166
+        - 177
+      method_calls:
+      - name: on_notified_fork_choice_update
+        normalized_method: ProcessInvalidExecutionPayload
+        evidence: null
+      scenario_ids: []
+      transition_type: error
+    - guard: IsApiNon200Response
+      actions:
+      - RetryWithBackoff
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 190
+        - 195
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsPayloadStatusValid
+      actions:
+      - SendLatestForkchoiceState
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 152
+        - 164
+      method_calls:
+      - name: on_notified_fork_choice_update
+        normalized_method: SendLatestForkchoiceState
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+  - id: execute_layer_relation.payload_building
+    label: Payload Building — Proposer Duty
+    category: exec
+    transitions:
+    - guard: IsForkchoicePayloadAttributesPresent
+      actions:
+      - GetLocalPayloadFromEngine
+      - SubmitBlindedBlockToBuilder
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 144
+        - 196
+      method_calls:
+      - name: forkchoice_updated
+        normalized_method: GetLocalPayloadFromEngine
+        evidence: null
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsExecutionLayerSyncing
+      actions:
+      - ThrowIllegalStateForkChoiceNotReady
+      next_state: execute_layer_relation.idle
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: error
+    - guard: IsBlockInputNotGossipOrigin
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence: null
+      method_calls: []
+      scenario_ids: []
+      transition_type: normal
+generated_at: '2026-07-27T18:58:14.443240+00:00'
+_iteration: 2
+_workflow: execute_layer_relation

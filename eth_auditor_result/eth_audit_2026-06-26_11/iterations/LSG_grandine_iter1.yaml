@@ -1,0 +1,314 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-downloads blocks from peers via BeaconBlocksByRange RPC, validates
+    them, and applies them to advance fork-choice until the local head reaches the
+    network target. Includes P2P peer selection, batching, and failure recovery.
+  mode: sequential
+  initial_state: initial_sync.idle
+  states:
+  - id: initial_sync.idle
+    label: Idle
+    category: control
+    transitions:
+    - guard: P2pToSync::AddPeer
+      actions:
+      - AddPeerToSyncManager
+      next_state: initial_sync.discovering_peers
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: run
+        lines:
+        - 268
+        - 271
+      method_calls:
+      - self.sync_manager.add_peer
+      - self.request_blobs_and_blocks_if_ready
+      normalized_methods:
+      - DiscoverOrTrackPeers
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.discovering_peers
+    label: Discovering Peers
+    category: p2p
+    transitions:
+    - guard: ChainToSyncFound
+      actions:
+      - SelectSyncTarget
+      next_state: initial_sync.building_batches
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: find_peers_to_sync
+        lines:
+        - 1053
+        - 1072
+      method_calls:
+      - self.find_chain_to_sync
+      - self.chain_peers_shuffled
+      normalized_methods:
+      - SelectSyncTarget
+      - DiscoverOrTrackPeers
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.building_batches
+    label: Building Batches
+    category: control
+    transitions:
+    - guard: SyncMode::Default
+      actions:
+      - RequestBlocksByRange
+      next_state: initial_sync.requesting_data
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_back_sync_batches
+        lines:
+        - 281
+        - 295
+      method_calls:
+      - self.find_peers_to_sync
+      - build_back_sync_batches
+      normalized_methods:
+      - DiscoverOrTrackPeers
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: normal
+    - guard: SyncTarget::BlobSidecar
+      actions:
+      - RequestBlobsByRange
+      next_state: initial_sync.requesting_data
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: request_batches
+        lines:
+        - 971
+        - 1012
+      method_calls:
+      - self.sync_manager.add_blob_request_by_range
+      normalized_methods:
+      - FetchBlobSidecarsByRange
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsPeerEarliestSlotBeyondRequest
+      actions:
+      - SkipPeerForBatch
+      next_state: initial_sync.building_batches
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 500
+        - 511
+      method_calls:
+      - self.peer_earliest_available_slot
+      normalized_methods:
+      - ValidatePeerStatus
+      scenario_ids: []
+      transition_type: normal
+    - guard: SyncWithoutReconstructionDisabled
+      actions:
+      - EnableSidecarReconstruction
+      next_state: initial_sync.building_batches
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: is_reconstruction_enabled_for
+        lines:
+        - 2671
+        - 2679
+      method_calls:
+      - self.store_config().sync_without_reconstruction
+      normalized_methods:
+      - CheckStaticRequestLimits
+      scenario_ids: []
+      transition_type: static
+  - id: initial_sync.requesting_data
+    label: Requesting Data
+    category: network
+    transitions:
+    - guard: RequestExpired
+      actions:
+      - ReportPeerAndRetry
+      next_state: initial_sync.handling_failure
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: retry_sync_batches
+        lines:
+        - 711
+        - 722
+      method_calls:
+      - SyncToP2p::ReportPeer
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+    - guard: P2pToSync::RemovePeer
+      actions:
+      - RemovePeerAndRetryBatches
+      next_state: initial_sync.handling_failure
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: remove_peer
+        lines:
+        - 202
+        - 217
+      method_calls:
+      - self.block_requests.remove_peer
+      normalized_methods:
+      - ClearStaleSyncState
+      scenario_ids: []
+      transition_type: error
+    - guard: RangeRequestFinished
+      actions:
+      - ProcessBlockBatchResponse
+      next_state: initial_sync.validating_batches
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: blocks_by_range_request_finished
+        lines:
+        - 958
+        - 973
+      method_calls:
+      - self.block_requests.request_by_range_finished
+      normalized_methods:
+      - HandleP2PResponse
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.validating_batches
+    label: Validating Batches
+    category: validation
+    transitions:
+    - guard: BatchVerificationSuccess
+      actions:
+      - ValidateBlockBatch
+      next_state: initial_sync.applying_blocks
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: check_back_sync_progress
+        lines:
+        - 628
+        - 637
+      method_calls:
+      - back_sync.verify_blocks
+      normalized_methods:
+      - ValidateBlockBatch
+      scenario_ids: []
+      transition_type: normal
+    - guard: BatchVerificationFailed
+      actions:
+      - LogInvalidBatch
+      next_state: initial_sync.handling_failure
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: check_back_sync_progress
+        lines:
+        - 637
+        - 640
+      method_calls:
+      - back_sync.verify_blocks
+      normalized_methods:
+      - ValidateBlockBatch
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.applying_blocks
+    label: Applying Blocks
+    category: state
+    transitions:
+    - guard: BlockIsValid
+      actions:
+      - ImportBlock
+      next_state: initial_sync.building_batches
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: accept_block
+        lines:
+        - 2068
+        - 2075
+      method_calls:
+      - accept_block
+      normalized_methods:
+      - ApplyBlockBatch
+      scenario_ids: []
+      transition_type: normal
+    - guard: BlockIsInvalid
+      actions:
+      - RejectBlock
+      next_state: initial_sync.handling_failure
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: reject_block
+        lines:
+        - 2400
+        - 2413
+      method_calls:
+      - warn_with_peers!
+      - self.send_to_p2p
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+    - guard: IsBackSynced
+      actions:
+      - CompleteBackSync
+      next_state: initial_sync.completed
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_back_synced
+        lines:
+        - 1365
+        - 1377
+      method_calls:
+      - self.sync_manager.cache_clear
+      - self.sync_direction = SyncDirection::Forward
+      normalized_methods:
+      - ClearStaleSyncState
+      - SwitchSyncMode
+      scenario_ids: []
+      transition_type: boundary
+  - id: initial_sync.handling_failure
+    label: Handling Failure
+    category: error
+    transitions:
+    - guard: NewPeerForRetryAvailable
+      actions:
+      - RetrySyncBatch
+      next_state: initial_sync.building_batches
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: retry_batch
+        lines:
+        - 228
+        - 242
+      method_calls:
+      - retry_batch
+      normalized_methods:
+      - RotateSyncPeer
+      - RetryRangeRequest
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.completed
+    label: Completed
+    category: control
+    transitions:
+    - guard: SyncStatusUpdate
+      actions:
+      - UpdateSyncStatus
+      next_state: initial_sync.finalized
+      evidence:
+        file: http_api/src/task.rs
+        function: handle_sync_statuses
+        lines:
+        - 169
+        - 172
+      method_calls:
+      - is_synced.set
+      normalized_methods:
+      - CompleteInitialSync
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.finalized
+    label: Finalized
+    category: control
+    transitions: []
+generated_at: '2026-06-26T10:16:12.679195+00:00'
+_iteration: 1
+_workflow: initial_sync

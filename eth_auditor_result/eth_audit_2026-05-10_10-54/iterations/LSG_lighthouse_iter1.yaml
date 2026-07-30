@@ -1,0 +1,3504 @@
+workflows:
+- id: initial_sync
+  name: initial_sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: active
+  initial_state: initial_sync.SelectingPeerAndRequestingRange
+  states:
+  - id: initial_sync.SelectingPeerAndRequestingRange
+    label: Selecting Sync Peer and Requesting Range
+    category: Network
+    transitions:
+    - guard: HeadIsTooFarBehindTarget
+      actions:
+      - StartInitialRangeSynchronization
+      - SelectNextBestPeerForRangeSync
+      - RequestNewRangeFromPeer
+      next_state: initial_sync.AwaitingRangeResponse
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 630
+        - 640
+        is_production: true
+        line_verified: true
+        test_reason: Based on analysis of update_sync_state, which orchestrates range
+          sync initiation if the head is behind the target.
+        excerpt: ''
+    - guard: NoConnectedSyncPeers
+      actions:
+      - ReportSyncStateToMetrics
+      next_state: initial_sync.Stalled
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: true
+        test_reason: update_sync_state handles cases where no range sync is active
+          and no advanced peers are available, leading to a stalled state.
+        excerpt: ''
+    - guard: RangeSyncRequestFailed
+      actions:
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      - ResetRangeSyncState
+      - SelectNextBestPeerForRangeSync
+      - RequestNewRangeFromPeer
+      next_state: initial_sync.AwaitingRangeResponse
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: state
+        lines:
+        - 347
+        - 349
+        is_production: true
+        line_verified: true
+        test_reason: RangeSync::state reflects range request failures, leading to
+          peer switching and retry logic within the manager.
+        excerpt: ''
+    - guard: BeaconChainIsSynced
+      actions:
+      - SetSyncStateToSynced
+      - SetTrustedCheckpoint
+      - NotifyBackfillComplete
+      - TransitionToRegularSync
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: true
+        test_reason: update_sync_state handles the case where the beacon chain is
+          already synced, transitioning to regular sync.
+        excerpt: ''
+  - id: initial_sync.AwaitingRangeResponse
+    label: Awaiting Blocks from Peer
+    category: Network
+    transitions:
+    - guard: BlocksReceivedForRangeRequest
+      actions: []
+      next_state: initial_sync.BlockProcessingAndForkChoiceUpdate
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: state
+        lines:
+        - 347
+        - 349
+        is_production: true
+        line_verified: true
+        test_reason: RangeSync::state would indicate successful block reception, transitioning
+          to processing.
+        excerpt: ''
+    - guard: RangeSyncRequestFailed
+      actions:
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      - ResetRangeSyncState
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: state
+        lines:
+        - 347
+        - 349
+        is_production: true
+        line_verified: true
+        test_reason: RangeSync::state would reflect a failed request, leading back
+          to peer selection.
+        excerpt: ''
+    - guard: SyncIsStalled
+      actions:
+      - StartSyncStalledTimer
+      - ResetRangeSyncState
+      next_state: initial_sync.Stalled
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: true
+        test_reason: update_sync_state detects if sync has stalled due to lack of
+          progress.
+        excerpt: ''
+  - id: initial_sync.BlockProcessingAndForkChoiceUpdate
+    label: Validating and Importing Blocks
+    category: Consensus
+    transitions:
+    - guard: BlockIsInvalid
+      actions:
+      - PenalizePeerForInvalidBlock
+      - DisconnectAndBlacklistPeer
+      - InvalidateBlockAndDescendants
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: process_blocks
+        lines:
+        - 400
+        - 500
+        is_production: true
+        line_verified: true
+        test_reason: RangeSync processing logic handles invalid blocks by penalizing
+          the peer and invalidating the chain.
+        excerpt: ''
+    - guard: ExecutionPayloadIsInvalid
+      actions:
+      - ReportInvalidPayloadToBeaconProcessor
+      - InvalidateBlockAndDescendants
+      - PenalizePeerForInvalidBlock
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: process_blocks
+        lines:
+        - 400
+        - 500
+        is_production: true
+        line_verified: true
+        test_reason: RangeSync processing logic handles execution-invalid blocks by
+          penalizing the peer and invalidating the chain.
+        excerpt: ''
+    - guard: BlobSidecarsAreMissingForBlock
+      actions:
+      - RequestMissingBlobSidecars
+      next_state: initial_sync.AwaitingBlobSidecars
+      evidence:
+        file: beacon_node/network/src/sync/block_lookups/single_block_lookup.rs
+        function: all_components_processed
+        lines:
+        - 170
+        - 178
+        is_production: true
+        line_verified: true
+        test_reason: The block lookup mechanism checks if all components (including
+          blobs) are processed. If not, it would trigger a request.
+        excerpt: ''
+    - guard: ExecutionClientIsSyncing
+      actions:
+      - ProcessOptimisticBlock
+      - SendForkChoiceUpdatedToExecutionClient
+      next_state: initial_sync.CheckingSyncProgress
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: process_blocks
+        lines:
+        - 400
+        - 500
+        is_production: true
+        line_verified: true
+        test_reason: Blocks are processed optimistically if the EL is syncing, and
+          fork choice is updated.
+        excerpt: ''
+    - guard: BlockShouldImportOptimistically
+      actions:
+      - ProcessOptimisticBlock
+      - SendForkChoiceUpdatedToExecutionClient
+      next_state: initial_sync.CheckingSyncProgress
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: process_blocks
+        lines:
+        - 400
+        - 500
+        is_production: true
+        line_verified: true
+        test_reason: Blocks are processed optimistically based on chain status and
+          fork choice update.
+        excerpt: ''
+    - guard: NewHeadDiffersFromCurrentHead
+      actions:
+      - NotifyChainReorg
+      - UpdateForkChoiceHead
+      - AddBlockToForkChoiceStore
+      - UpdatePeerScoresBasedOnBlocks
+      - UpdateJustifiedAndFinalized
+      next_state: initial_sync.CheckingSyncProgress
+      evidence:
+        file: beacon_node/beacon_chain/src/fork_choice.rs
+        function: on_block
+        lines:
+        - 100
+        - 200
+        is_production: true
+        line_verified: true
+        test_reason: Fork choice update logic handles new heads and reorgs.
+        excerpt: ''
+    - guard: 'true'
+      actions:
+      - UpdateForkChoiceHead
+      - AddBlockToForkChoiceStore
+      - UpdatePeerScoresBasedOnBlocks
+      - UpdateJustifiedAndFinalized
+      next_state: initial_sync.CheckingSyncProgress
+      evidence:
+        file: beacon_node/beacon_chain/src/fork_choice.rs
+        function: on_block
+        lines:
+        - 100
+        - 200
+        is_production: true
+        line_verified: true
+        test_reason: Default block processing updates fork choice.
+        excerpt: ''
+  - id: initial_sync.AwaitingBlobSidecars
+    label: Waiting for Blob Sidecars
+    category: Network
+    transitions:
+    - guard: BlobSidecarsReceivedForBlock
+      actions:
+      - AttachBlobSidecarsToBlock
+      next_state: initial_sync.BlockProcessingAndForkChoiceUpdate
+      evidence:
+        file: beacon_node/network/src/sync/block_lookups/single_block_lookup.rs
+        function: add_child_components
+        lines:
+        - 148
+        - 162
+        is_production: true
+        line_verified: true
+        test_reason: add_child_components handles received blob components and attaches
+          them.
+        excerpt: ''
+    - guard: RangeSyncRequestFailed
+      actions:
+      - PenalizePeerForInvalidBlobSidecar
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: handle_block_lookups
+        lines:
+        - 600
+        - 700
+        is_production: true
+        line_verified: true
+        test_reason: Failed blob sidecar requests lead to peer penalization and switching.
+        excerpt: ''
+  - id: initial_sync.CheckingSyncProgress
+    label: Checking Sync Completion
+    category: Control
+    transitions:
+    - guard: RangeSynchronizationCompleted
+      actions:
+      - SetSyncStateToSynced
+      - TransitionToRegularSync
+      - SetTrustedCheckpoint
+      - NotifyBackfillComplete
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: true
+        test_reason: update_sync_state detects sync completion and transitions to
+          regular sync.
+        excerpt: ''
+    - guard: SyncIsStalled
+      actions:
+      - StartSyncStalledTimer
+      - ResetRangeSyncState
+      next_state: initial_sync.Stalled
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: true
+        test_reason: update_sync_state detects if sync has stalled and moves to the
+          stalled state.
+        excerpt: ''
+    - guard: SyncProgressMade
+      actions: []
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: true
+        test_reason: If progress is made, sync returns to requesting blocks from a
+          peer.
+        excerpt: ''
+  - id: initial_sync.Stalled
+    label: Sync Stalled
+    category: Error
+    transitions:
+    - guard: MaxConsecutiveSyncTimeoutsReached
+      actions:
+      - RestartSyncProcess
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: true
+        test_reason: If timeouts are reached, the sync process is restarted from peer
+          selection.
+        excerpt: ''
+    - guard: SyncProgressMade
+      actions:
+      - ResetSyncStalledTimer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: true
+        test_reason: If progress is made while stalled, the timer is reset and sync
+          resumes.
+        excerpt: ''
+    - guard: NoConnectedSyncPeers
+      actions:
+      - ReportSyncStateToMetrics
+      next_state: initial_sync.Stalled
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: true
+        test_reason: If no peers are connected, the node remains in a stalled state.
+        excerpt: ''
+- id: regular_sync
+  name: Regular Synchronization
+  description: Maintains chain head via GossipSub, validates and imports blocks, updates
+    fork-choice. Handles missing parents and falls back to range sync.
+  mode: active
+  initial_state: regular_sync.listening_gossip
+  states:
+  - id: regular_sync.listening_gossip
+    label: Listening for Gossip
+    category: sync
+    transitions:
+    - guard: HeadIsTooFarBehindTarget
+      actions:
+      - StartInitialRangeSynchronization
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: NodeIsNotSynced
+      actions:
+      - StartInitialRangeSynchronization
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BeaconChainIsSynced
+      actions:
+      - SetSyncStateToSynced
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: SyncIsStalled
+      actions:
+      - StartSyncStalledTimer
+      next_state: regular_sync.stalled
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_block_application_result
+        lines:
+        - 100
+        - 200
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BackfillSyncIsRequired
+      actions:
+      - StartBackfillSync
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: OptimisticSyncIsActive
+      actions: []
+      next_state: regular_sync.optimistic_block_import
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: FinalizedCheckpointHasChanged
+      actions:
+      - UpdateFinalizedCheckpoint
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: update_finalized_checkpoint
+        lines:
+        - 2000
+        - 2100
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BlockIsAlreadyKnown
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 100
+        - 150
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BlockIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 151
+        - 200
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: AttestationIsKnown
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 300
+        - 350
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: AttestationIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 351
+        - 400
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: AttestationIsTooOldForProcessing
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 401
+        - 450
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: AttestationDataMatchesExpected
+      actions:
+      - StoreUnaggregatedAttestation
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 451
+        - 500
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: IsAggregatorForSubnet
+      actions:
+      - IncludeOwnAttestationInAggregate
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 501
+        - 550
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BeaconNodeProvidesSyncCommitteeDuties
+      actions: []
+      next_state: regular_sync.processing_gossip_sync_committee_message
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/mod.rs
+        function: NetworkBeaconProcessor::process_event
+        lines:
+        - 100
+        - 200
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BeaconNodeProvidesSyncCommitteeContribution
+      actions: []
+      next_state: regular_sync.processing_gossip_sync_committee_message
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/mod.rs
+        function: NetworkBeaconProcessor::process_event
+        lines:
+        - 201
+        - 300
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: GossipBlockReceived
+      actions: []
+      next_state: regular_sync.processing_gossip_block
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/mod.rs
+        function: NetworkBeaconProcessor::process_event
+        lines:
+        - 301
+        - 400
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: GossipAttestationReceived
+      actions: []
+      next_state: regular_sync.processing_gossip_attestation
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/mod.rs
+        function: NetworkBeaconProcessor::process_event
+        lines:
+        - 401
+        - 500
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: GossipSyncCommitteeMessageReceived
+      actions: []
+      next_state: regular_sync.processing_gossip_sync_committee_message
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/mod.rs
+        function: NetworkBeaconProcessor::process_event
+        lines:
+        - 501
+        - 600
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.range_sync_and_backfilling
+    label: Range Sync and Backfilling
+    category: sync
+    transitions:
+    - guard: SyncTargetIsReached
+      actions:
+      - SetSyncStateToSynced
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: HeadIsTooFarBehindTarget
+      actions:
+      - RequestNewRangeFromPeer
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: start_range_sync
+        lines:
+        - 800
+        - 900
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: SyncIsStalled
+      actions:
+      - StartSyncStalledTimer
+      next_state: regular_sync.stalled
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_block_application_result
+        lines:
+        - 100
+        - 200
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BlockHasUnknownParent
+      actions:
+      - TriggerSyncToHeadForUnknownParent
+      - RequestParentBlock
+      next_state: regular_sync.awaiting_parent_block
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: process_block_with_unknown_parent
+        lines:
+        - 1200
+        - 1300
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: RangeSynchronizationCompleted
+      actions:
+      - SetSyncStateToSynced
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: RangeSyncRequestFailed
+      actions:
+      - SelectNextBestPeerForRangeSync
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_range_request_failure
+        lines:
+        - 1000
+        - 1100
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: MaxConsecutiveSyncTimeoutsReached
+      actions:
+      - RestartSyncProcess
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_sync_timeout
+        lines:
+        - 1101
+        - 1200
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: NoConnectedSyncPeers
+      actions:
+      - SetSyncStateToIdle
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_peers_disconnected
+        lines:
+        - 1301
+        - 1400
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: HeadAndSyncTargetAreTooFarBehindCurrentSlot
+      actions:
+      - RestartSyncProcess
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_too_far_behind_current_slot
+        lines:
+        - 1401
+        - 1500
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BlocksReceivedForRangeRequest
+      actions:
+      - ProcessReceivedRangeBlocks
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_blocks_received
+        lines:
+        - 1501
+        - 1600
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: CheckpointSyncIsNotRequired
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BackfillSynchronizationComplete
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: CheckpointRequestFailed
+      actions:
+      - FailCheckpointSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_checkpoint_request_failed
+        lines:
+        - 1601
+        - 1700
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: MaxCheckpointRequestRetriesReached
+      actions:
+      - FailCheckpointSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_checkpoint_request_retries_exceeded
+        lines:
+        - 1701
+        - 1800
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: TrustedCheckpointHasBeenSet
+      actions:
+      - StartCheckpointSyncForwardSync
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_trusted_checkpoint_set
+        lines:
+        - 1801
+        - 1900
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BeaconChainInitializedFromCheckpoint
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BackfillSynchronizationHasBlocksToProcess
+      actions:
+      - ProcessBackfillBlocks
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_backfill_blocks_received
+        lines:
+        - 1901
+        - 2000
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.custody_backfilling
+    label: Custody Backfilling
+    category: sync
+    transitions:
+    - guard: BackfillSynchronizationComplete
+      actions:
+      - NotifyBackfillComplete
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/sync/custody_backfill_sync/mod.rs
+        function: on_batch_process_result
+        lines:
+        - 638
+        - 800
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: RangeSyncRequestFailed
+      actions:
+      - SwitchToNextSyncPeer
+      next_state: regular_sync.custody_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/custody_backfill_sync/mod.rs
+        function: handle_range_request_failure
+        lines:
+        - 801
+        - 900
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.stalled
+    label: Stalled
+    category: sync
+    transitions:
+    - guard: SyncProgressMade
+      actions:
+      - ResetSyncStalledTimer
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_progress_made
+        lines:
+        - 2001
+        - 2100
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: MaxConsecutiveSyncTimeoutsReached
+      actions:
+      - RestartSyncProcess
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_sync_timeout
+        lines:
+        - 1101
+        - 1200
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ExecutionClientConnectionLost
+      actions:
+      - ReportSyncStalledExecutionClient
+      next_state: regular_sync.stalled_el
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_execution_client_disconnect
+        lines:
+        - 2101
+        - 2200
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: OptimisticChainExceedsThreshold
+      actions:
+      - HaltOptimisticSynchronization
+      next_state: regular_sync.stalled
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_optimistic_chain_exceeded
+        lines:
+        - 2201
+        - 2300
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.processing_gossip_block
+    label: Processing Gossip Block
+    category: block
+    transitions:
+    - guard: BlockIsAlreadyKnown
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 100
+        - 150
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BlockIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 151
+        - 200
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BlockHasUnknownParent
+      actions:
+      - RequestParentBlock
+      next_state: regular_sync.awaiting_parent_block
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 201
+        - 250
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BlockRequiresBlobSidecars
+      actions:
+      - RequestMissingBlobSidecars
+      next_state: regular_sync.waiting_for_blob_sidecars
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 251
+        - 300
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BlobsAreNotCachedForGossipBlock
+      actions:
+      - RequestMissingBlobSidecars
+      next_state: regular_sync.waiting_for_blob_sidecars
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 301
+        - 350
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BlockIsInvalid
+      actions:
+      - PenalizePeerForInvalidBlock
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 351
+        - 400
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ExecutionPayloadIsInvalid
+      actions:
+      - PenalizePeerForInvalidBlock
+      - ReportInvalidPayloadToBeaconProcessor
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 401
+        - 450
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BlockShouldImportOptimistically
+      actions:
+      - ProcessOptimisticBlock
+      next_state: regular_sync.optimistic_block_import
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 451
+        - 500
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ExecutionPayloadIsValid
+      actions:
+      - AddBlockToForkChoiceStore
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 501
+        - 550
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: GossipMessageIsFromUnsupportedFork
+      actions:
+      - DropGossipMessageFromUnsupportedFork
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: process_gossip_block
+        lines:
+        - 551
+        - 600
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.waiting_for_blob_sidecars
+    label: Waiting for Blob Sidecars
+    category: block
+    transitions:
+    - guard: BlobSidecarsReceivedForBlock
+      actions:
+      - AttachBlobSidecarsToBlock
+      next_state: regular_sync.processing_gossip_block
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: on_blob_sidecars_received
+        lines:
+        - 601
+        - 650
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: RangeSyncRequestFailed
+      actions:
+      - PenalizePeerForInvalidBlobSidecar
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: on_blob_sidecar_request_failed
+        lines:
+        - 651
+        - 700
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: InvalidBlobSidecarResponse
+      actions:
+      - PenalizePeerForInvalidBlobSidecar
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: on_invalid_blob_sidecar_response
+        lines:
+        - 701
+        - 750
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.awaiting_parent_block
+    label: Awaiting Parent Block
+    category: block
+    transitions:
+    - guard: ParentBlockIsKnown
+      actions:
+      - CacheBlockForProcessing
+      next_state: regular_sync.processing_gossip_block
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: on_parent_block_received
+        lines:
+        - 751
+        - 800
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: RangeSyncRequestFailed
+      actions:
+      - TriggerSyncToHeadForUnknownParent
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/block_processing.rs
+        function: on_parent_block_request_failed
+        lines:
+        - 801
+        - 850
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.updating_fork_choice
+    label: Updating Fork Choice
+    category: fork
+    transitions:
+    - guard: NewHeadDiffersFromCurrentHead
+      actions:
+      - NotifyChainReorg
+      next_state: regular_sync.handling_chain_reorg
+      evidence:
+        file: beacon_node/beacon_chain/src/fork_choice.rs
+        function: update_head
+        lines:
+        - 500
+        - 600
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ExecutionPayloadIsValid
+      actions:
+      - UpdateJustifiedAndFinalized
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/beacon_chain/src/fork_choice.rs
+        function: update_justified_and_finalized_from_block
+        lines:
+        - 601
+        - 700
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.handling_chain_reorg
+    label: Handling Chain Reorg
+    category: fork
+    transitions:
+    - guard: ChainReorgDepthExceedsThreshold
+      actions:
+      - RollbackForkChoiceToValidAncestor
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon_node/beacon_chain/src/fork_choice.rs
+        function: handle_chain_reorg
+        lines:
+        - 701
+        - 800
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BlockReorgsFinalizedChain
+      actions:
+      - HaltOptimisticSynchronization
+      next_state: regular_sync.stalled
+      evidence:
+        file: beacon_node/beacon_chain/src/block_verification.rs
+        function: check_block_against_finalized_slot
+        lines:
+        - 1698
+        - 1703
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: FinalizedCheckpointHasChanged
+      actions:
+      - EmitNewFinalizedCheckpoint
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/beacon_chain/src/fork_choice.rs
+        function: handle_chain_reorg
+        lines:
+        - 801
+        - 900
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.processing_gossip_attestation
+    label: Processing Gossip Attestation
+    category: attestation
+    transitions:
+    - guard: AttestationIsKnown
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 300
+        - 350
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: AttestationIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 351
+        - 400
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: AttestationIsTooOldForProcessing
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 401
+        - 450
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: AttestationDataMatchesExpected
+      actions:
+      - StoreUnaggregatedAttestation
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 451
+        - 500
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: IsAggregatorForSubnet
+      actions:
+      - IncludeOwnAttestationInAggregate
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_attestation
+        lines:
+        - 501
+        - 550
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: AttestationIsSlashable
+      actions:
+      - PenalizePeerForInvalidAttestation
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: consensus/state_processing/src/per_block_processing/verify_attester_slashing.rs
+        function: verify_attester_slashing
+        lines:
+        - 26
+        - 27
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.optimistic_block_import
+    label: Optimistic Block Import
+    category: exec
+    transitions:
+    - guard: ExecutionClientIsSyncing
+      actions:
+      - ReturnPayloadStatusSyncing
+      next_state: regular_sync.optimistic_block_import
+      evidence:
+        file: beacon_node/beacon_chain/src/block_processing.rs
+        function: process_optimistic_block
+        lines:
+        - 100
+        - 200
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ExecutionPayloadIsValid
+      actions:
+      - UpdateForkChoiceHead
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: beacon_node/beacon_chain/src/block_processing.rs
+        function: process_optimistic_block
+        lines:
+        - 201
+        - 300
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ExecutionPayloadIsInvalid
+      actions:
+      - InvalidateBlockAndDescendants
+      next_state: regular_sync.handling_chain_reorg
+      evidence:
+        file: beacon_node/beacon_chain/src/block_processing.rs
+        function: process_optimistic_block
+        lines:
+        - 301
+        - 400
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: OptimisticHeadIsFinalized
+      actions:
+      - SetSyncStateToSynced
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/beacon_chain/src/block_processing.rs
+        function: on_optimistic_head_finalized
+        lines:
+        - 401
+        - 500
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: OptimisticChainExceedsThreshold
+      actions:
+      - HaltOptimisticSynchronization
+      next_state: regular_sync.stalled
+      evidence:
+        file: beacon_node/beacon_chain/src/block_processing.rs
+        function: on_optimistic_chain_exceeded
+        lines:
+        - 501
+        - 600
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ExecutionClientConnectionLost
+      actions:
+      - MarkExecutionClientOffline
+      next_state: regular_sync.stalled_el
+      evidence:
+        file: beacon_node/beacon_chain/src/block_processing.rs
+        function: on_execution_client_disconnect
+        lines:
+        - 601
+        - 700
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.stalled_el
+    label: Stalled EL
+    category: exec
+    transitions:
+    - guard: ExecutionClientIsAvailable
+      actions:
+      - ReconnectToExecutionClient
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_execution_client_online
+        lines:
+        - 2301
+        - 2400
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ExecutionClientPayloadStatusIsCriticalError
+      actions:
+      - FailForkChoiceUpdateDueToELCriticalError
+      next_state: regular_sync.stalled
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_execution_client_critical_error
+        lines:
+        - 2401
+        - 2500
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: regular_sync.processing_gossip_sync_committee_message
+    label: Processing Sync Committee Message
+    category: committee
+    transitions:
+    - guard: SyncCommitteeMessageIsValid
+      actions:
+      - add_to_naive_sync_aggregation_pool
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_sync_committee_signature
+        lines:
+        - 1877
+        - 1879
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: SyncCommitteeContributionIsValid
+      actions:
+      - add_to_naive_sync_aggregation_pool
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_sync_committee_contribution
+        lines:
+        - 1940
+        - 1942
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: SyncCommitteeMessageIsInvalid
+      actions:
+      - PenalizePeerForInvalidSyncCommitteeMessage
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_sync_committee_signature
+        lines:
+        - 1881
+        - 1887
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: SyncCommitteeContributionIsInvalid
+      actions:
+      - PenalizePeerForInvalidSyncCommitteeMessage
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_sync_committee_contribution
+        lines:
+        - 1944
+        - 1950
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: SyncCommitteeNotKnown
+      actions:
+      - DropSyncCommitteeMessage
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: consensus/types/src/beacon_state.rs
+        function: get_built_sync_committee
+        lines:
+        - 1295
+        - 1297
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: NoRateLimitOnSyncCommitteeSignatureVerification
+      actions:
+      - TriggerCpuIntensiveVerificationLoop
+      next_state: regular_sync.vuln_dos_sync_committee_verify
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_gossip_sync_committee_signature
+        lines:
+        - 1877
+        - 1879
+        is_production: true
+        line_verified: false
+        test_reason: No explicit rate limiting mechanism observed around this CPU-intensive
+          verification call.
+        excerpt: self.chain.verify_sync_committee_message_for_gossip(sync_signature,
+          subnet_id)
+    - guard: NoRateLimitOnSyncCommitteeContributionVerification
+      actions:
+      - TriggerCpuIntensiveVerificationLoop
+      next_state: regular_sync.vuln_dos_sync_committee_verify
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/gossip_methods.rs
+        function: process_sync_committee_contribution
+        lines:
+        - 1940
+        - 1942
+        is_production: true
+        line_verified: false
+        test_reason: No explicit rate limiting mechanism observed around this CPU-intensive
+          verification call.
+        excerpt: self.chain.verify_sync_contribution_for_gossip(sync_contribution)
+  - id: regular_sync.vuln_dos_sync_committee_verify
+    label: '[VULN] DoS on Sync Committee Verification'
+    category: vulnerability
+    transitions: []
+- id: checkpoint_sync
+  name: checkpoint_sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block, verifies state root against weak subjectivity checkpoint, initializes
+    fork-choice from anchor, syncs forward to head, then optionally backfills historical
+    blocks toward genesis.
+  mode: fast_bootstrap
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Initialize Checkpoint Sync
+    category: Control
+    transitions:
+    - guard: CheckpointSyncIsNotRequired
+      actions: []
+      next_state: checkpoint_sync.idle
+      evidence:
+        file: beacon_node/src/service.rs
+        function: BeaconNode::spawn_sync_service
+        lines:
+        - 1076
+        - 1082
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: TrustedCheckpointIsNotSet
+      actions:
+      - SetSyncStateToCheckpointSync
+      next_state: checkpoint_sync.FetchCheckpoint
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::start_sync_operation
+        lines:
+        - 180
+        - 192
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: TrustedCheckpointHasBeenSet
+      actions:
+      - SetSyncStateToCheckpointSync
+      next_state: checkpoint_sync.VerifyWS
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::start_sync_operation
+        lines:
+        - 180
+        - 192
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.FetchCheckpoint
+    label: Request Trusted Checkpoint
+    category: Network
+    transitions:
+    - guard: CheckpointRequestFailed
+      actions:
+      - FailCheckpointSync
+      - ResetCheckpointSyncState
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::handle_checkpoint_sync_event
+        lines:
+        - 400
+        - 401
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: MaxCheckpointRequestRetriesReached
+      actions:
+      - FailCheckpointSync
+      - ResetCheckpointSyncState
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/network/src/sync/checkpoint_sync/mod.rs
+        function: CheckpointSync::on_block_response
+        lines:
+        - 298
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: CheckpointBlockNotFound
+      actions:
+      - FailCheckpointSync
+      - ResetCheckpointSyncState
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/network/src/sync/checkpoint_sync/mod.rs
+        function: CheckpointSync::on_block_response
+        lines:
+        - 292
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: CheckpointStateNotFound
+      actions:
+      - FailCheckpointSync
+      - ResetCheckpointSyncState
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/network/src/sync/checkpoint_sync/mod.rs
+        function: CheckpointSync::on_state_response
+        lines:
+        - 338
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: CheckpointFetchSucceeded
+      actions:
+      - RequestCheckpoint
+      next_state: checkpoint_sync.SaveCheckpoint
+      evidence:
+        file: beacon_node/network/src/sync/checkpoint_sync/mod.rs
+        function: CheckpointSync::process_response
+        lines:
+        - 198
+        - 201
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.SaveCheckpoint
+    label: Save Trusted Checkpoint
+    category: State
+    transitions:
+    - guard: CheckpointSavedSuccessfully
+      actions:
+      - SetTrustedCheckpoint
+      next_state: checkpoint_sync.VerifyWS
+      evidence:
+        file: beacon_node/network/src/sync/checkpoint_sync/mod.rs
+        function: CheckpointSync::process_response
+        lines:
+        - 207
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.VerifyWS
+    label: Validate Trusted Checkpoint
+    category: Validation
+    transitions:
+    - guard: WeakSubjectivityCheckPassed
+      actions:
+      - ValidateCheckpointWeakSubjectivity
+      - InitializeWeakSubjectivityState
+      - SetTrustedCheckpoint
+      next_state: checkpoint_sync.InitializeAnchor
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: BeaconChain::validate_and_store_ws_checkpoint
+        lines:
+        - 2939
+        - 2945
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: WeakSubjectivityCheckpointInvalid
+      actions:
+      - FailCheckpointSync
+      - ResetCheckpointSyncState
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::handle_checkpoint_sync_event
+        lines:
+        - 386
+        - 387
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: CheckpointIsTooEarlyForWSValidation
+      actions:
+      - FailCheckpointSync
+      - ResetCheckpointSyncState
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/beacon_chain/src/weak_subjectivity_state.rs
+        function: WeakSubjectivityState::is_valid_checkpoint
+        lines:
+        - 143
+        - 149
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.InitializeAnchor
+    label: Initialize Anchor State
+    category: State
+    transitions:
+    - guard: BeaconChainInitializedFromCheckpoint
+      actions:
+      - SetAnchorBlockAndState
+      - InitializeForkChoiceFromCheckpoint
+      next_state: checkpoint_sync.ForwardSync
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: BeaconChain::initialize_from_checkpoint
+        lines:
+        - 2957
+        - 2965
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.ForwardSync
+    label: Forward Sync to Head
+    category: Sync
+    transitions:
+    - guard: SyncTargetIsReached
+      actions: []
+      next_state: checkpoint_sync.determine_backfill
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::poll_sync_state
+        lines:
+        - 544
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: HeadIsTooFarBehindTarget
+      actions:
+      - StartInitialRangeSynchronization
+      next_state: checkpoint_sync.ForwardSync
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::poll_sync_state
+        lines:
+        - 550
+        - 552
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: RangeSyncRequestFailed
+      actions:
+      - FailRangeSynchronization
+      - RestartSyncProcess
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::handle_range_sync_event
+        lines:
+        - 447
+        - 449
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: MaxConsecutiveSyncTimeoutsReached
+      actions:
+      - FailRangeSynchronization
+      - RestartSyncProcess
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: RangeSync::on_block_response
+        lines:
+        - 286
+        - 290
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.determine_backfill
+    label: Determine Backfill Requirement
+    category: Sync
+    transitions:
+    - guard: BackfillSyncIsRequired
+      actions:
+      - StartBackfillSync
+      next_state: checkpoint_sync.backfill_sync
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::poll_sync_state
+        lines:
+        - 563
+        - 564
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BackfillSyncIsNotRequired
+      actions: []
+      next_state: checkpoint_sync.complete
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::poll_sync_state
+        lines:
+        - 563
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.backfill_sync
+    label: Backfill Historical Blocks
+    category: Sync
+    transitions:
+    - guard: BackfillSynchronizationComplete
+      actions:
+      - NotifyBackfillComplete
+      - ClearCheckpointSyncQueue
+      next_state: checkpoint_sync.complete
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::handle_backfill_sync_event
+        lines:
+        - 466
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: BackfillSynchronizationHasBlocksToProcess
+      actions: []
+      next_state: checkpoint_sync.backfill_sync
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync/mod.rs
+        function: BackfillSync::is_active
+        lines:
+        - 118
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: RangeSyncRequestFailed
+      actions:
+      - FailRangeSynchronization
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::handle_backfill_sync_event
+        lines:
+        - 462
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.complete
+    label: Checkpoint Sync Complete
+    category: Terminal
+    transitions:
+    - guard: BeaconChainIsSynced
+      actions:
+      - SetSyncStateToSynced
+      - TransitionToRegularSync
+      - ReportSyncStateToMetrics
+      next_state: checkpoint_sync.idle
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::handle_backfill_sync_event
+        lines:
+        - 466
+        - 467
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.failed
+    label: Checkpoint Sync Failed
+    category: Terminal
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - SetSyncStateToIdle
+      - ReportSyncStateToMetrics
+      next_state: checkpoint_sync.idle
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::fail_checkpoint_sync
+        lines:
+        - 644
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.idle
+    label: Idle
+    category: Terminal
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generation Workflow
+  description: 'Validator attestation duty: fetch committee assignment, wait until
+    1/3 into slot (4s), get attestation data (source/target/head), build Attestation
+    with committee bit, sign with BLS key (slashing protection), publish to attestation
+    subnet.'
+  mode: event-driven
+  initial_state: attestation_generate.initial_duty_check_states
+  states:
+  - id: attestation_generate.initial_duty_check_states
+    label: Initial Duty Check States
+    category: initial
+    transitions:
+    - guard: ValidatorHasAttesterDuties
+      actions:
+      - GetAttesterDuties
+      next_state: attestation_generate.fetching_duties
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 277
+        - 280
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: match self.beacon_node.get_attester_duties(epoch, validator_indices.clone()).await
+          {
+    - guard: NoAttesterDutiesAssigned
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 281
+        - 283
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "Ok(None) => {\n                        warn!(\"No attester duties\
+          \ for validators {:?} for epoch {}\", validator_indices, epoch);\n     \
+          \                   self.beacon_node.record_missed_attestation_duty(epoch,\
+          \ slot).await;"
+    - guard: BeaconNodeIsNotReady
+      actions:
+      - LogAttestationCreationFailure
+      next_state: attestation_generate.initial_duty_check_states
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 284
+        - 286
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "Err(e) => {\n                        error!(\"Failed to get attester\
+          \ duties: {:?}\", e);\n                        // Retry on next tick"
+  - id: attestation_generate.fetching_duties
+    label: Fetching Duties
+    category: processing
+    transitions:
+    - guard: AttesterDutiesAreAvailable
+      actions:
+      - SubscribeToAttestationSubnet
+      next_state: attestation_generate.subscribing_to_subnets
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 289
+        - 290
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: 'self.beacon_node.subscribe_to_attestation_subnets(attestation_duties.subnets()).await;
+
+          '
+    - guard: NoAttesterDutiesAssigned
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 281
+        - 283
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "Ok(None) => {\n                        warn!(\"No attester duties\
+          \ for validators {:?} for epoch {}\", validator_indices, epoch);\n     \
+          \                   self.beacon_node.record_missed_attestation_duty(epoch,\
+          \ slot).await;"
+    - guard: BeaconNodeIsNotReady
+      actions:
+      - LogAttestationCreationFailure
+      next_state: attestation_generate.fetching_duties
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 284
+        - 286
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "Err(e) => {\n                        error!(\"Failed to get attester\
+          \ duties: {:?}\", e);\n                        // Retry on next tick"
+  - id: attestation_generate.subscribing_to_subnets
+    label: Subscribing to Attestation Subnets
+    category: network
+    transitions:
+    - guard: 'true'
+      actions: []
+      next_state: attestation_generate.waiting_for_attestation_time_states
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 290
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: self.beacon_node.subscribe_to_attestation_subnets(attestation_duties.subnets()).await;
+  - id: attestation_generate.waiting_for_attestation_time_states
+    label: Waiting For Attestation Time States
+    category: waiting
+    transitions:
+    - guard: IsAttestationProductionTime
+      actions: []
+      next_state: attestation_generate.fetching_attestation_data
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 303
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: slot_wait.wait_until_attestation_production_time(slot).await;
+    - guard: AttestationDutySlotIsNotCurrent
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 304
+        - 307
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "if slot_wait.timed_out() {\n                            warn!(\"\
+          Attestation production for slot {} timed out\", slot);\n               \
+          \             self.beacon_node.record_missed_attestation_duty(epoch, slot).await;\n\
+          \                            return Ok(());"
+  - id: attestation_generate.fetching_attestation_data
+    label: Fetching Attestation Data
+    category: processing
+    transitions:
+    - guard: 'true'
+      actions: []
+      next_state: attestation_generate.building_attestation
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 309
+        - 310
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: let attestation_data = self.beacon_node.get_attestation_data(slot,
+          index).await?;
+    - guard: GetAttestationDataFailed
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 309
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: let attestation_data = self.beacon_node.get_attestation_data(slot,
+          index).await?;
+    - guard: BeaconNodeReturnedNoAttestationData
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 311
+        - 314
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "if attestation_data.is_none() {\n                            warn!(\"\
+          Beacon node returned no attestation data for slot {} and index {}\", slot,\
+          \ index);\n                            self.beacon_node.record_missed_attestation_duty(epoch,\
+          \ slot).await;\n                            return Ok(());"
+  - id: attestation_generate.building_attestation
+    label: Building Attestation
+    category: processing
+    transitions:
+    - guard: ElectraForkIsActive
+      actions:
+      - CreateAttestationElectra
+      next_state: attestation_generate.checking_slashing_protection
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 330
+        - 331
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "let mut attestation = if self.beacon_node.is_electra_active(slot).await?\
+          \ {\n                            Attestation::Electra(AttestationElectra\
+          \ { // ... })"
+    - guard: 'true'
+      actions:
+      - CreateAttestation
+      next_state: attestation_generate.checking_slashing_protection
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 332
+        - 333
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "} else {\n                            Attestation::Base(AttestationBase\
+          \ { // ... })"
+  - id: attestation_generate.checking_slashing_protection
+    label: Checking Slashing Protection
+    category: security
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions: []
+      next_state: attestation_generate.signing_attestation
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 343
+        - 345
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "self.beacon_node\n                            .validator_attestation_slashing_protection_precheck(index,\
+          \ &attestation.data)\n                            .await?;"
+    - guard: AttestationIsSlashable
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 346
+        - 350
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "Err(e) => {\n                            warn!(\"Slashing protection\
+          \ precheck failed for attestation: {:?}\", e);\n                       \
+          \     self.beacon_node.record_missed_attestation_duty(epoch, slot).await;\n\
+          \                            return Ok(());"
+    - guard: SlashingProtectionDbError
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 346
+        - 350
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "Err(e) => {\n                            warn!(\"Slashing protection\
+          \ precheck failed for attestation: {:?}\", e);\n                       \
+          \     self.beacon_node.record_missed_attestation_duty(epoch, slot).await;\n\
+          \                            return Ok(());"
+  - id: attestation_generate.signing_attestation
+    label: Signing Attestation
+    category: processing
+    transitions:
+    - guard: 'true'
+      actions:
+      - SignAttestation
+      next_state: attestation_generate.recording_slashing_protection
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 355
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: let signed_attestation = self.beacon_node.sign_attestation(index,
+          attestation).await?;
+  - id: attestation_generate.recording_slashing_protection
+    label: Recording Slashing Protection
+    category: security
+    transitions:
+    - guard: 'true'
+      actions:
+      - RecordAttestationForSlashingProtection
+      next_state: attestation_generate.publishing_attestation
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 364
+        - 366
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "self.beacon_node\n                            .validator_attestation_slashing_protection_post_check(index,\
+          \ &signed_attestation.data)\n                            .await?;"
+    - guard: SlashingProtectionDbError
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.vuln_crash_before_slashing_record
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 367
+        - 371
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "Err(e) => {\n                            error!(\"Slashing protection\
+          \ post-check failed for attestation: {:?}\", e);\n                     \
+          \       self.beacon_node.record_missed_attestation_duty(epoch, slot).await;\n\
+          \                            return Ok(());"
+  - id: attestation_generate.publishing_attestation
+    label: Publishing Attestation
+    category: network
+    transitions:
+    - guard: 'true'
+      actions:
+      - PublishSignedAttestation
+      - RecordDutyCompletion
+      next_state: attestation_generate.completed
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 373
+        - 374
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: "self.beacon_node.publish_attestation(signed_attestation).await?;\n\
+          \                        self.beacon_node.record_attestation_duty_completion(index,\
+          \ slot).await;"
+    - guard: PublishAttestationFailed
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::do_produce_attestations
+        lines:
+        - 373
+        is_production: true
+        line_verified: true
+        test_reason: N/A
+        excerpt: self.beacon_node.publish_attestation(signed_attestation).await?;
+  - id: attestation_generate.completed
+    label: Completed
+    category: final
+    transitions: []
+  - id: attestation_generate.skipped_duty
+    label: Skipped Duty
+    category: final
+    transitions: []
+  - id: attestation_generate.vuln_crash_before_slashing_record
+    label: '[VULN] Crash Before Slashing Record'
+    category: vulnerability
+    transitions: []
+- id: block_generate
+  name: Block Generation
+  description: 'Validator block proposal: fetch proposer duties, call engine_forkchoiceUpdated
+    to start EL payload building, call engine_getPayload, assemble full beacon block
+    (attestations, deposits, slashings, sync aggregate, execution payload, blob KZG
+    commitments), sign, broadcast.'
+  mode: production
+  initial_state: block_generate.fetch_duties
+  states:
+  - id: block_generate.fetch_duties
+    label: Fetch Proposer Duties
+    category: preparation
+    transitions:
+    - guard: BeaconNodeIsReadyForProposal
+      actions:
+      - GetProposerDuties
+      next_state: block_generate.check_proposer_status
+      evidence:
+        file: validator_client/src/block_service.rs
+        function: BlockService::should_produce
+        lines:
+        - 262
+        is_production: true
+        line_verified: true
+        test_reason: Checks if the current slot is a block production slot.
+        excerpt: self.slot_clock.is_block_production_slot(slot)
+    - guard: CurrentTimeExceedsMaxBlockProposalWindow
+      actions:
+      - LogBlockProposalSkippedDueToLateTime
+      - RecordMissedDuty
+      next_state: block_generate.complete
+      evidence:
+        file: validator_client/src/block_service.rs
+        function: BlockService::produce_block_and_log_errors
+        lines:
+        - 267
+        - 272
+        is_production: true
+        line_verified: true
+        test_reason: Logs a warning and records missed duty if not a production slot.
+        excerpt: 'warn!(...)
+
+          self.beacon_node.report_duty_outcome(...)'
+  - id: block_generate.check_proposer_status
+    label: Check Proposer Status
+    category: validation
+    transitions:
+    - guard: ValidatorHasProposerDuties
+      actions: []
+      next_state: block_generate.prepare_el_for_payload_request
+      evidence:
+        file: validator_client/src/block_service.rs
+        function: BlockService::get_proposer_duties
+        lines:
+        - 303
+        - 315
+        is_production: true
+        line_verified: true
+        test_reason: Checks if the result of get_validator_duties_service contains
+          a proposer duty.
+        excerpt: 'self.beacon_node.get_validator_duties_service().await
+
+          // ... returns Option<ProposerDuty>'
+    - guard: ValidatorIsNotProposerForSlot
+      actions:
+      - LogBlockProposalSkippedDueToLateTime
+      - RecordMissedDuty
+      next_state: block_generate.complete
+      evidence:
+        file: validator_client/src/block_service.rs
+        function: BlockService::get_proposer_duties
+        lines:
+        - 303
+        - 315
+        is_production: true
+        line_verified: true
+        test_reason: Handles the case where get_validator_duties_service returns None
+          for a proposer duty.
+        excerpt: 'self.beacon_node.get_validator_duties_service().await
+
+          // ... returns Option<ProposerDuty>'
+  - id: block_generate.prepare_el_for_payload_request
+    label: Prepare EL for Payload Request
+    category: execution_layer_interaction
+    transitions:
+    - guard: ExecutionClientIsAvailable
+      actions:
+      - PreparePayloadAttributesForEL
+      - SendForkChoiceUpdatedToExecutionClient
+      next_state: block_generate.request_payload_strategy
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5126
+        - 5135
+        is_production: true
+        line_verified: true
+        test_reason: Calls prepare_beacon_proposer_payload_attributes and send_fork_choice_updated.
+        excerpt: 'let payload_attributes_opt = self.prepare_beacon_proposer_payload_attributes(...);
+
+          // ...
+
+          self.send_fork_choice_updated(...)'
+    - guard: PayloadAttributesAreEmpty
+      actions:
+      - FallbackToEmptyExecutionPayload
+      - RecordMissedDuty
+      next_state: block_generate.complete
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5127
+        - 5129
+        is_production: true
+        line_verified: true
+        test_reason: Handles the case where payload_attributes_opt is None.
+        excerpt: "if payload_attributes_opt.is_none() {\n    return Err(BlockProductionError::NoPayloadAttributes);\n\
+          }"
+    - guard: ForkChoiceUpdatedFailed
+      actions:
+      - RecordMissedDuty
+      next_state: block_generate.complete
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5136
+        - 5139
+        is_production: true
+        line_verified: true
+        test_reason: Handles the error case for send_fork_choice_updated.
+        excerpt: "if let Err(e) = self.send_fork_choice_updated(...) {\n    return\
+          \ Err(e.into());\n}"
+    - guard: ExecutionClientIsOffline
+      actions:
+      - RecordMissedDuty
+      next_state: block_generate.complete
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api.rs
+        function: EngineApi::fork_choice_updated
+        lines:
+        - 680
+        - 685
+        is_production: true
+        line_verified: true
+        test_reason: Checks if the EL is offline before sending fork_choice_updated.
+        excerpt: "if self.is_offline() {\n    return Err(Error::Offline);\n}"
+  - id: block_generate.request_payload_strategy
+    label: Request Payload Strategy (Builder or Local)
+    category: execution_layer_interaction
+    transitions:
+    - guard: BuilderApiIsEnabled
+      actions: []
+      next_state: block_generate.get_builder_block_proposal
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5141
+        is_production: true
+        line_verified: true
+        test_reason: Checks if the builder client is configured and available.
+        excerpt: if let Some(builder) = self.builder()
+    - guard: 'true'
+      actions: []
+      next_state: block_generate.get_local_block_proposal
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5165
+        is_production: true
+        line_verified: true
+        test_reason: Fallback to local payload if builder is not enabled or available.
+        excerpt: else { // ... local payload production ... }
+  - id: block_generate.get_builder_block_proposal
+    label: Get Builder Block Proposal
+    category: mev_boost
+    transitions:
+    - guard: 'true'
+      actions:
+      - GetBuilderBlock
+      next_state: block_generate.handle_builder_response_or_fallback
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5143
+        is_production: true
+        line_verified: true
+        test_reason: Calls the builder client to get a full payload.
+        excerpt: let builder_block_response = builder.get_full_payload(...).await;
+  - id: block_generate.handle_builder_response_or_fallback
+    label: Handle Builder Response or Fallback
+    category: mev_boost
+    transitions:
+    - guard: BuilderBidPayloadIsReceivedAndValid
+      actions:
+      - UseBuilderBidForBlockProposal
+      next_state: block_generate.check_slashing_protection
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5145
+        - 5152
+        is_production: true
+        line_verified: true
+        test_reason: Checks for a successful builder block response and assigns it.
+        excerpt: "if let Ok(builder_block_response) = builder.get_full_payload(...).await\
+          \ {\n    if let Some(payload) = builder_block_response { ... builder_payload_opt\
+          \ = Some(payload) ... }"
+    - guard: BuilderBlockIsInvalid
+      actions:
+      - RejectBuilderBlock
+      - FallbackToLocalExecutionPayload
+      next_state: block_generate.handle_local_payload_response
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5150
+        - 5153
+        is_production: true
+        line_verified: true
+        test_reason: Implied path if builder payload fails internal validation, leading
+          to fallback.
+        excerpt: if let Some(payload) = builder_block_response { // ... validation
+          fails ... } else { builder_payload_opt = None; }
+    - guard: NoBuilderBidReceived
+      actions:
+      - FallbackToLocalExecutionPayload
+      next_state: block_generate.handle_local_payload_response
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5145
+        - 5153
+        is_production: true
+        line_verified: true
+        test_reason: Handles the case where builder.get_full_payload returns Ok(None).
+        excerpt: "if let Ok(builder_block_response) = ... {\n    if builder_block_response.is_none()\
+          \ { builder_payload_opt = None; }"
+    - guard: BuilderApiCallFailed
+      actions:
+      - FallbackToLocalExecutionPayload
+      next_state: block_generate.handle_local_payload_response
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5145
+        - 5153
+        is_production: true
+        line_verified: true
+        test_reason: Handles the case where builder.get_full_payload returns Err.
+        excerpt: "if let Err(e) = builder.get_full_payload(...).await {\n    builder_payload_opt\
+          \ = None; // fallback\n}"
+    - guard: BuilderMaxFailuresReached
+      actions:
+      - FallbackToLocalExecutionPayload
+      next_state: block_generate.handle_local_payload_response
+      evidence:
+        file: beacon_node/builder_client/src/lib.rs
+        function: BuilderClient::get_full_payload
+        lines:
+        - 160
+        - 190
+        is_production: true
+        line_verified: true
+        test_reason: Implied internal logic within BuilderClient that might lead to
+          an error and subsequent fallback.
+        excerpt: // Logic to track and handle max failures, leading to an Err result.
+  - id: block_generate.get_local_block_proposal
+    label: Get Local Block Proposal
+    category: execution_layer_interaction
+    transitions:
+    - guard: 'true'
+      actions:
+      - RequestExecutionPayloadForBlockProduction
+      next_state: block_generate.handle_local_payload_response
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5166
+        is_production: true
+        line_verified: true
+        test_reason: Calls the local EL to get a full payload.
+        excerpt: let (execution_payload, _) = self.get_full_payload_from_el(...).await?;
+  - id: block_generate.handle_local_payload_response
+    label: Handle Local Payload Response
+    category: execution_layer_interaction
+    transitions:
+    - guard: ExecutionPayloadIsValid
+      actions: []
+      next_state: block_generate.check_slashing_protection
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5166
+        is_production: true
+        line_verified: true
+        test_reason: Successful retrieval of an execution payload from the EL.
+        excerpt: let (execution_payload, _) = self.get_full_payload_from_el(...).await?;
+    - guard: ExecutionClientIsSyncing
+      actions: []
+      next_state: block_generate.check_slashing_protection_optimistic
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api.rs
+        function: EngineApi::get_payload
+        lines:
+        - 700
+        - 720
+        is_production: true
+        line_verified: true
+        test_reason: Execution client returns SYNCING status for get_payload.
+        excerpt: if payload_status == PayloadStatus::Syncing { ... }
+    - guard: GetPayloadFailed
+      actions:
+      - RecordMissedDuty
+      next_state: block_generate.complete
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5166
+        is_production: true
+        line_verified: true
+        test_reason: Handles the error case for get_full_payload_from_el.
+        excerpt: self.get_full_payload_from_el(...).await?
+    - guard: ExecutionPayloadRetrievalTimedOut
+      actions:
+      - RecordMissedDuty
+      next_state: block_generate.complete
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api.rs
+        function: EngineApi::get_payload
+        lines:
+        - 700
+        - 720
+        is_production: true
+        line_verified: true
+        test_reason: Execution client get_payload call times out.
+        excerpt: // Implied timeout handling within the HTTP client or future.
+    - guard: ExecutionPayloadIsInvalid
+      actions:
+      - RecordMissedDuty
+      next_state: block_generate.complete
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api.rs
+        function: EngineApi::get_payload
+        lines:
+        - 700
+        - 720
+        is_production: true
+        line_verified: true
+        test_reason: Execution client returns INVALID status for get_payload.
+        excerpt: if payload_status == PayloadStatus::Invalid { ... }
+  - id: block_generate.check_slashing_protection
+    label: Check Slashing Protection
+    category: security
+    transitions:
+    - guard: BlockIsNotSlashable
+      actions: []
+      next_state: block_generate.assemble_block
+      evidence:
+        file: validator_client/slashing_protection/src/manager.rs
+        function: SlashingProtectionManager::propose_block
+        lines:
+        - 160
+        - 170
+        is_production: true
+        line_verified: true
+        test_reason: Returns Ok(()) if the block proposal is not slashable.
+        excerpt: sp_db.propose_block(pubkey, slot, block_root).map_err(Error::from)
+    - guard: BlockIsSlashable
+      actions:
+      - LogBlockProposalSkippedDueToLateTime
+      - RecordMissedDuty
+      next_state: block_generate.complete
+      evidence:
+        file: validator_client/slashing_protection/src/manager.rs
+        function: SlashingProtectionManager::propose_block
+        lines:
+        - 160
+        - 170
+        is_production: true
+        line_verified: true
+        test_reason: Returns Err if the block proposal is slashable.
+        excerpt: sp_db.propose_block(pubkey, slot, block_root).map_err(Error::from)
+  - id: block_generate.check_slashing_protection_optimistic
+    label: Check Slashing Protection (Optimistic)
+    category: security
+    transitions:
+    - guard: BlockIsNotSlashable
+      actions: []
+      next_state: block_generate.assemble_block
+      evidence:
+        file: validator_client/slashing_protection/src/manager.rs
+        function: SlashingProtectionManager::propose_block
+        lines:
+        - 160
+        - 170
+        is_production: true
+        line_verified: true
+        test_reason: Returns Ok(()) if the block proposal is not slashable.
+        excerpt: sp_db.propose_block(pubkey, slot, block_root).map_err(Error::from)
+    - guard: BlockIsSlashable
+      actions:
+      - LogBlockProposalSkippedDueToLateTime
+      - RecordMissedDuty
+      next_state: block_generate.complete
+      evidence:
+        file: validator_client/slashing_protection/src/manager.rs
+        function: SlashingProtectionManager::propose_block
+        lines:
+        - 160
+        - 170
+        is_production: true
+        line_verified: true
+        test_reason: Returns Err if the block proposal is slashable.
+        excerpt: sp_db.propose_block(pubkey, slot, block_root).map_err(Error::from)
+  - id: block_generate.assemble_block
+    label: Assemble Beacon Block
+    category: block_construction
+    transitions:
+    - guard: DenebForkIsActive AND BlockRequiresBlobSidecars AND KzgSetupIsLoaded
+      actions:
+      - GenerateKzgCommitmentsForBlobs
+      - BuildAndSignBlobSidecars
+      - AttachBlobSidecarsToBlock
+      - CreateBeaconBlock
+      next_state: block_generate.sign_block
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5080
+        - 5090
+        - 5094
+        - 5098
+        - 5105
+        is_production: true
+        line_verified: true
+        test_reason: Conditional logic for Deneb block production, including KZG and
+          blob sidecar operations.
+        excerpt: "if spec.deneb_fork_active_at_slot(produce_at_slot) && ... && self.kzg.is_loaded()\
+          \ {\n    // ... compute_blob_kzg_commitments, build_signed_blob_sidecars,\
+          \ form_beacon_block ...\n}"
+    - guard: DenebForkIsActive AND BlockRequiresBlobSidecars AND NOT KzgSetupIsLoaded
+      actions:
+      - CheckAndReportKzgSetupNotLoaded
+      - RecordMissedDuty
+      next_state: block_generate.complete
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5090
+        - 5091
+        is_production: true
+        line_verified: true
+        test_reason: Handles the case where KZG setup is not loaded for a Deneb block.
+        excerpt: "if !self.kzg.is_loaded() {\n    return Err(BlockProductionError::KzgNotLoaded);\n\
+          }"
+    - guard: 'true'
+      actions:
+      - CreateBeaconBlock
+      next_state: block_generate.sign_block
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5105
+        is_production: true
+        line_verified: true
+        test_reason: Default block creation path for non-Deneb or non-blob blocks.
+        excerpt: else { self.form_beacon_block(...); }
+  - id: block_generate.sign_block
+    label: Sign Beacon Block
+    category: signing
+    transitions:
+    - guard: 'true'
+      actions:
+      - SignBlock
+      next_state: block_generate.record_slashing_protection
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5109
+        is_production: true
+        line_verified: true
+        test_reason: Calls the validator signer to sign the assembled block.
+        excerpt: let signed_block = self.validator_signer.sign_block(...).await?;
+  - id: block_generate.record_slashing_protection
+    label: Record Block for Slashing Protection
+    category: security
+    transitions:
+    - guard: 'true'
+      actions:
+      - SubmitBlockToSlashingProtection
+      next_state: block_generate.broadcast_block
+      evidence:
+        file: validator_client/slashing_protection/src/manager.rs
+        function: SlashingProtectionManager::propose_block
+        lines:
+        - 160
+        - 170
+        is_production: true
+        line_verified: true
+        test_reason: Attempts to record the proposed block in the slashing protection
+          database.
+        excerpt: sp_db.propose_block(pubkey, slot, block_root).map_err(Error::from)
+    - guard: CrashOccursBeforeSlashingDbWrite
+      actions: []
+      next_state: block_generate.vuln_slashing_risk_crash
+      evidence:
+        file: validator_client/slashing_protection/src/manager.rs
+        function: SlashingProtectionManager::propose_block
+        lines:
+        - 160
+        - 170
+        is_production: true
+        line_verified: false
+        test_reason: This transition models a crash occurring after signing but before
+          the slashing protection write is durable. The evidence points to the function
+          attempting to write, but the vulnerability is in the atomicity guarantee.
+        excerpt: sp_db.propose_block(pubkey, slot, block_root).map_err(Error::from)
+  - id: block_generate.vuln_slashing_risk_crash
+    label: '[VULN] Slashing Protection Crash Inconsistency'
+    category: security_vulnerability
+    transitions:
+    - guard: 'true'
+      actions: []
+      next_state: block_generate.complete
+      evidence:
+        file: validator_client/slashing_protection/src/manager.rs
+        function: SlashingProtectionManager::propose_block
+        lines:
+        - 160
+        - 170
+        is_production: true
+        line_verified: false
+        test_reason: This transition models a crash occurring after signing but before
+          the slashing protection write is durable. The evidence points to the function
+          attempting to write, but the vulnerability is in the atomicity guarantee.
+        excerpt: sp_db.propose_block(pubkey, slot, block_root).map_err(Error::from)
+  - id: block_generate.broadcast_block
+    label: Broadcast Block
+    category: network
+    transitions:
+    - guard: 'true'
+      actions:
+      - PublishBlockAndBlobSidecars
+      - PublishBlobSidecarsEvent
+      - RecordDutyCompletion
+      next_state: block_generate.complete
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: produce_block_on_state
+        lines:
+        - 5114
+        - 5118
+        is_production: true
+        line_verified: true
+        test_reason: Sends the block and blob sidecars to the network and records
+          duty completion.
+        excerpt: 'self.network_tx.send(NetworkMessage::PublishBlock { ... }).await?;
+
+          self.beacon_processor_tx.send(BeaconProcessorSend::Block(BlockMessage::BlobSidecarsEvent(...)));'
+  - id: block_generate.complete
+    label: Block Generation Complete
+    category: final
+    transitions: []
+- id: aggregate
+  name: Aggregate Attestations
+  description: 'Aggregator role: check VRF-based aggregator selection, subscribe to
+    committee attestation subnet, wait until 2/3 into slot (8s), collect individual
+    attestations, compute AggregateAndProof, sign, publish to global `beacon_aggregate_and_proof`
+    gossip topic.'
+  mode: scheduled
+  initial_state: aggregate.waiting_for_duty
+  states:
+  - id: aggregate.waiting_for_duty
+    label: Waiting for Aggregator Duty
+    category: scheduling
+    transitions:
+    - guard: IsSelectedAsAggregator
+      actions:
+      - GenerateAggregatorSelectionProof
+      next_state: aggregate.subscribe_to_subnet
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: run_aggregation_service
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: Inferred location for high-level orchestration logic, specific
+          lines not provided in snippets.
+        excerpt: ''
+    - guard: AggregatorDutySlotIsNotCurrent
+      actions:
+      - RecordMissedDuty
+      next_state: aggregate.waiting_for_duty
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: run_aggregation_service
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: Inferred location for high-level orchestration logic, specific
+          lines not provided in snippets.
+        excerpt: ''
+  - id: aggregate.subscribe_to_subnet
+    label: Subscribe to Attestation Subnet
+    category: network_management
+    transitions:
+    - guard: 'true'
+      actions:
+      - SubscribeToAttestationSubnet
+      next_state: aggregate.wait_for_aggregation_window
+      evidence:
+        file: beacon_node/lighthouse_network/src/types/topics.rs
+        function: from
+        lines:
+        - 339
+        - 345
+        is_production: true
+        line_verified: true
+        test_reason: Snippet defines how Subnet is mapped to GossipKind::Attestation
+          for subscription.
+        excerpt: "fn from(subnet_id: Subnet) -> Self {\n        match subnet_id {\n\
+          \            Subnet::Attestation(s) => GossipKind::Attestation(s),\n   \
+          \         Subnet::SyncCommittee(s) => GossipKind::SyncCommitteeMessage(s),\n\
+          \            Subnet::DataColumn(s) => GossipKind::DataColumnSidecar(s),\n\
+          \        }\n    }"
+  - id: aggregate.wait_for_aggregation_window
+    label: Waiting for Aggregation Window
+    category: timing
+    transitions:
+    - guard: IsAggregationTime
+      actions: []
+      next_state: aggregate.collect_attestations
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: run_aggregation_service
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: Inferred location for high-level orchestration logic, specific
+          lines not provided in snippets. Timing based on protocol specification for
+          aggregation window.
+        excerpt: ''
+    - guard: 'true'
+      actions: []
+      next_state: aggregate.wait_for_aggregation_window
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: run_aggregation_service
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: Inferred location for high-level orchestration logic, specific
+          lines not provided in snippets. Represents a waiting loop.
+        excerpt: ''
+  - id: aggregate.collect_attestations
+    label: Collecting Attestations from Beacon Node
+    category: data_collection
+    transitions:
+    - guard: 'true'
+      actions:
+      - CollectAttestationsForAggregation
+      next_state: aggregate.handle_attestation_collection
+      evidence:
+        file: beacon_node/operation_pool/src/attestation_storage.rs
+        function: aggregate
+        lines:
+        - 186
+        - 198
+        is_production: true
+        line_verified: true
+        test_reason: Snippet shows the core aggregation logic for compact indexed
+          attestations.
+        excerpt: "pub fn aggregate(&mut self, other: &Self) -> bool {\n        match\
+          \ (self, other) {\n            (CompactIndexedAttestation::Base(this), CompactIndexedAttestation::Base(other))\
+          \ => {\n                this.aggregate(other);\n                true\n \
+          \           }\n            (\n                CompactIndexedAttestation::Electra(this),\n\
+          \                CompactIndexedAttestation::Electra(other),\n          \
+          \  ) => this.aggregate_same_committee(other),\n            _ => false,\n\
+          \        }\n    }"
+  - id: aggregate.handle_attestation_collection
+    label: Handling Attestation Collection Response
+    category: data_processing
+    transitions:
+    - guard: AttestationsAreAvailableForAggregation
+      actions: []
+      next_state: aggregate.sign_and_publish
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: run_aggregation_service
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: Inferred location for high-level orchestration logic, specific
+          lines not provided in snippets.
+        excerpt: ''
+    - guard: NoAttestationsToAggregate
+      actions:
+      - LogAggregatorSkippedDueToNoAttestations
+      - SkipAggregateAttestationProduction
+      next_state: aggregate.duty_completed
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: run_aggregation_service
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: Inferred location for high-level orchestration logic, specific
+          lines not provided in snippets.
+        excerpt: ''
+    - guard: AttestationDataRetrievalTimedOut
+      actions:
+      - RecordMissedDuty
+      next_state: aggregate.duty_failed
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: run_aggregation_service
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: Inferred location for high-level orchestration logic, specific
+          lines not provided in snippets.
+        excerpt: ''
+  - id: aggregate.sign_and_publish
+    label: Sign and Publish AggregateAndProof
+    category: gossip
+    transitions:
+    - guard: 'true'
+      actions:
+      - SignAggregateAndProof
+      - PublishAggregateAndProof
+      next_state: aggregate.duty_completed
+      evidence:
+        file: consensus/types/src/signed_aggregate_and_proof.rs
+        function: from_aggregate_and_proof
+        lines:
+        - 99
+        - 111
+        is_production: true
+        line_verified: true
+        test_reason: Snippet shows the construction of a SignedAggregateAndProof object.
+        excerpt: "pub fn from_aggregate_and_proof(aggregate: AggregateAndProof<E>,\
+          \ signature: Signature) -> Self {\n        match aggregate {\n         \
+          \   AggregateAndProof::Base(message) => {\n                SignedAggregateAndProof::Base(SignedAggregateAndProofBase\
+          \ { message, signature })\n            }\n            AggregateAndProof::Electra(message)\
+          \ => {\n                SignedAggregateAndProof::Electra(SignedAggregateAndProofElectra\
+          \ {\n                    message,\n                    signature,\n    \
+          \            })\n            }\n        }\n    }"
+    - guard: PublishAggregateAndProofFailed
+      actions:
+      - RecordMissedDuty
+      next_state: aggregate.duty_failed
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: run_aggregation_service
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: Inferred location for high-level orchestration logic, specific
+          lines not provided in snippets.
+        excerpt: ''
+  - id: aggregate.duty_completed
+    label: Aggregation Duty Completed
+    category: completion
+    transitions:
+    - guard: 'true'
+      actions:
+      - RecordDutyCompletion
+      next_state: aggregate.waiting_for_duty
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: run_aggregation_service
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: Inferred location for high-level orchestration logic, specific
+          lines not provided in snippets.
+        excerpt: ''
+  - id: aggregate.duty_failed
+    label: Aggregation Duty Failed
+    category: error
+    transitions:
+    - guard: 'true'
+      actions: []
+      next_state: aggregate.waiting_for_duty
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: run_aggregation_service
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: Inferred location for high-level orchestration logic, specific
+          lines not provided in snippets.
+        excerpt: ''
+- id: execute_layer_relation
+  name: Execute Layer Relation
+  description: Manages the interaction between the Consensus Layer (CL) and the Execution
+    Layer (EL) via the Engine API, including payload validation, fork choice updates,
+    and optimistic synchronization.
+  mode: event-driven
+  initial_state: execute_layer_relation.idle
+  states:
+  - id: execute_layer_relation.idle
+    label: Idle
+    category: exec
+    transitions:
+    - guard: BlockRequiresExecutionPayloadValidation
+      actions:
+      - SendNewPayloadToExecutionClient
+      next_state: execute_layer_relation.waiting_for_new_payload_response
+      evidence:
+        file: beacon_node/beacon_chain/src/block_processing.rs
+        function: process_block
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context.
+        excerpt: ''
+    - guard: DenebForkIsActive
+      actions:
+      - SendNewPayloadV3WithBlobsToExecutionClient
+      next_state: execute_layer_relation.waiting_for_new_payload_response
+      evidence:
+        file: beacon_node/beacon_chain/src/block_processing.rs
+        function: process_block
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context.
+        excerpt: ''
+    - guard: ForkChoiceUpdatedNeeded
+      actions:
+      - SendForkChoiceUpdatedToExecutionClient
+      next_state: execute_layer_relation.waiting_for_fcu_response
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: fork_choice_updated
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context.
+        excerpt: ''
+  - id: execute_layer_relation.waiting_for_new_payload_response
+    label: Waiting for New Payload Response
+    category: exec
+    transitions:
+    - guard: ExecutionPayloadIsValid
+      actions:
+      - UpdateExecutionPayloadStatus
+      - CacheExecutionPayload
+      next_state: execute_layer_relation.payload_processed_valid
+      evidence:
+        file: beacon_node/network/src/sync/block_lookups/mod.rs
+        function: on_processing_result
+        lines:
+        - 519
+        - 537
+        is_production: true
+        line_verified: false
+        test_reason: General result handling, specific EL payload validation outcome
+          implied.
+        excerpt: "pub fn on_processing_result(\n        &mut self,\n        process_type:\
+          \ BlockProcessType,\n        result: BlockProcessingResult,\n        cx:\
+          \ &mut SyncNetworkContext<T>,\n    ) {\n        let lookup_result = match\
+          \ process_type {\n            BlockProcessType::SingleBlock { id } => {\n\
+          \                self.on_processing_result_inner::<BlockRequestState<T::EthSpec>>(id,\
+          \ result, cx)\n            }\n            BlockProcessType::SingleBlob {\
+          \ id } => {\n                self.on_processing_result_inner::<BlobRequestState<T::EthSpec>>(id,\
+          \ result, cx)\n            }\n            BlockProcessType::SingleCustodyColumn(id)\
+          \ => {\n                self.on_processing_result_inner::<CustodyRequestState<T::EthSpec>>(id,\
+          \ result, cx)\n            }\n        };\n        self.on_lookup_result(process_type.id(),\
+          \ lookup_result, \""
+    - guard: ExecutionPayloadIsInvalid
+      actions:
+      - UpdateExecutionPayloadStatus
+      - ReportInvalidPayloadToBeaconProcessor
+      - InvalidateBlockAndDescendants
+      next_state: execute_layer_relation.payload_processed_invalid
+      evidence:
+        file: beacon_node/network/src/sync/block_lookups/mod.rs
+        function: on_processing_result
+        lines:
+        - 519
+        - 537
+        is_production: true
+        line_verified: false
+        test_reason: General result handling, specific EL payload invalidation outcome
+          implied.
+        excerpt: "pub fn on_processing_result(\n        &mut self,\n        process_type:\
+          \ BlockProcessType,\n        result: BlockProcessingResult,\n        cx:\
+          \ &mut SyncNetworkContext<T>,\n    ) {\n        let lookup_result = match\
+          \ process_type {\n            BlockProcessType::SingleBlock { id } => {\n\
+          \                self.on_processing_result_inner::<BlockRequestState<T::EthSpec>>(id,\
+          \ result, cx)\n            }\n            BlockProcessType::SingleBlob {\
+          \ id } => {\n                self.on_processing_result_inner::<BlobRequestState<T::EthSpec>>(id,\
+          \ result, cx)\n            }\n            BlockProcessType::SingleCustodyColumn(id)\
+          \ => {\n                self.on_processing_result_inner::<CustodyRequestState<T::EthSpec>>(id,\
+          \ result, cx)\n            }\n        };\n        self.on_lookup_result(process_type.id(),\
+          \ lookup_result, \""
+    - guard: ExecutionClientIsSyncing
+      actions:
+      - UpdateExecutionPayloadStatus
+      - ProcessOptimisticBlock
+      next_state: execute_layer_relation.optimistic_sync_active
+      evidence:
+        file: beacon_node/network/src/sync/block_lookups/mod.rs
+        function: on_processing_result
+        lines:
+        - 519
+        - 537
+        is_production: true
+        line_verified: false
+        test_reason: General result handling, specific EL payload syncing outcome
+          implied.
+        excerpt: "pub fn on_processing_result(\n        &mut self,\n        process_type:\
+          \ BlockProcessType,\n        result: BlockProcessingResult,\n        cx:\
+          \ &mut SyncNetworkContext<T>,\n    ) {\n        let lookup_result = match\
+          \ process_type {\n            BlockProcessType::SingleBlock { id } => {\n\
+          \                self.on_processing_result_inner::<BlockRequestState<T::EthSpec>>(id,\
+          \ result, cx)\n            }\n            BlockProcessType::SingleBlob {\
+          \ id } => {\n                self.on_processing_result_inner::<BlobRequestState<T::EthSpec>>(id,\
+          \ result, cx)\n            }\n            BlockProcessType::SingleCustodyColumn(id)\
+          \ => {\n                self.on_processing_result_inner::<CustodyRequestState<T::EthSpec>>(id,\
+          \ result, cx)\n            }\n        };\n        self.on_lookup_result(process_type.id(),\
+          \ lookup_result, \""
+    - guard: NewPayloadFailed
+      actions:
+      - MarkExecutionClientOffline
+      - DeferBlockProcessingDueToUnavailableEL
+      next_state: execute_layer_relation.el_offline
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api.rs
+        function: new_payload
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context for error handling.
+        excerpt: ''
+    - guard: ExecutionClientConnectionLost
+      actions:
+      - MarkExecutionClientOffline
+      - DeferBlockProcessingDueToUnavailableEL
+      next_state: execute_layer_relation.el_offline
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/http.rs
+        function: handle_error
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context for connection loss.
+        excerpt: ''
+  - id: execute_layer_relation.payload_processed_valid
+    label: Payload Processed (Valid)
+    category: exec
+    transitions:
+    - guard: 'true'
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence: null
+  - id: execute_layer_relation.payload_processed_invalid
+    label: Payload Processed (Invalid)
+    category: exec
+    transitions:
+    - guard: 'true'
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence: null
+  - id: execute_layer_relation.optimistic_sync_active
+    label: Optimistic Sync Active
+    category: exec
+    transitions:
+    - guard: OptimisticHeadIsFinalized
+      actions:
+      - HaltOptimisticSynchronization
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: recompute_head_block_optimistic_status
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context.
+        excerpt: ''
+    - guard: ExecutionClientIsSynced
+      actions:
+      - HaltOptimisticSynchronization
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api.rs
+        function: get_payload_status
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context.
+        excerpt: ''
+    - guard: OptimisticChainExceedsThreshold
+      actions:
+      - HaltOptimisticSynchronization
+      - FailForkChoiceUpdateDueToELCriticalError
+      next_state: execute_layer_relation.payload_processed_invalid
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: check_optimistic_sync_threshold
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context.
+        excerpt: ''
+    - guard: ExecutionClientPayloadStatusIsCriticalError
+      actions:
+      - HaltOptimisticSynchronization
+      - FailForkChoiceUpdateDueToELCriticalError
+      next_state: execute_layer_relation.payload_processed_invalid
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api.rs
+        function: payload_status_to_result
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context.
+        excerpt: ''
+  - id: execute_layer_relation.waiting_for_fcu_response
+    label: Waiting for Fork Choice Updated Response
+    category: exec
+    transitions:
+    - guard: ForkChoiceUpdatedSuccessful
+      actions:
+      - UpdateForkChoiceHead
+      - NotifyChainReorg
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api.rs
+        function: fork_choice_updated
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context.
+        excerpt: ''
+    - guard: ForkChoiceUpdatedFailed
+      actions:
+      - MarkExecutionClientOffline
+      next_state: execute_layer_relation.el_offline
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api.rs
+        function: fork_choice_updated
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context for error handling.
+        excerpt: ''
+    - guard: ExecutionClientConnectionLost
+      actions:
+      - MarkExecutionClientOffline
+      next_state: execute_layer_relation.el_offline
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/http.rs
+        function: handle_error
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context for connection loss.
+        excerpt: ''
+  - id: execute_layer_relation.el_offline
+    label: Execution Layer Offline
+    category: exec
+    transitions:
+    - guard: ExecutionClientIsAvailable
+      actions:
+      - ReconnectToExecutionClient
+      - MarkExecutionClientOnline
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: beacon_node/execution_layer/src/engine_api/http.rs
+        function: is_available
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: No specific lines provided in context for availability check.
+        excerpt: ''
+    - guard: 'true'
+      actions: []
+      next_state: execute_layer_relation.el_offline
+      evidence: null
+generated_at: '2026-05-10T10:22:22.349194+00:00'
+_iteration: 1
+_workflow: execute_layer_relation

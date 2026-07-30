@@ -1,0 +1,1201 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC, validates
+    batches, and applies them to advance fork-choice until the network target slot
+    is reached.
+  mode: sync
+  initial_state: initial_sync.idle
+  states:
+  - id: initial_sync.idle
+    label: Idle
+    category: waiting
+    transitions:
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - UpdateSyncTarget
+      next_state: initial_sync.target_evaluation
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getRangeSyncTarget
+        lines:
+        - 104
+        - 163
+  - id: initial_sync.target_evaluation
+    label: Evaluating Target & Peers
+    category: processing
+    transitions:
+    - guard: HasSufficientPeers
+      actions:
+      - RequestBeaconBlocksByRange
+      next_state: initial_sync.downloading_blocks
+      evidence:
+        file: packages/beacon-node/src/sync/range/utils/updateChains.ts
+        function: prioritizeSyncChains
+        lines:
+        - 60
+        - 66
+  - id: initial_sync.downloading_blocks
+    label: Downloading Block Batches
+    category: networking
+    transitions:
+    - guard: AreBlobsSupported
+      actions:
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.downloading_blobs
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: getSyncChainsDebugState
+        lines:
+        - 168
+        - 172
+    - guard: IsBlockBatchContiguous
+      actions:
+      - ProcessBlockBatch
+      next_state: initial_sync.processing_batch
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+    - guard: SyncIsStalled
+      actions:
+      - RestartSyncChain
+      next_state: initial_sync.idle
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+    - guard: UnboundedMemoryAllocation
+      actions:
+      - TriggerOOM
+      next_state: initial_sync.vuln_oom
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+  - id: initial_sync.downloading_blobs
+    label: Downloading Blob Batches
+    category: networking
+    transitions:
+    - guard: IsBlobBatchContiguous
+      actions:
+      - ProcessBlobSidecarBatch
+      - ProcessBlockBatch
+      next_state: initial_sync.processing_batch
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+  - id: initial_sync.processing_batch
+    label: Processing Block Batch
+    category: processing
+    transitions:
+    - guard: StateTransitionIsValid
+      actions:
+      - ApplyBatchToForkChoice
+      next_state: initial_sync.applying_batch
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - DisconnectPeer
+      next_state: initial_sync.target_evaluation
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+    - guard: TocTouValidationGap
+      actions:
+      - ExploitConcurrentImport
+      next_state: initial_sync.vuln_race_import
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: getSyncChainsDebugState
+        lines:
+        - 168
+        - 172
+  - id: initial_sync.applying_batch
+    label: Applying Batch To Fork Choice
+    category: processing
+    transitions:
+    - guard: IsSyncTargetReached
+      actions:
+      - UpdateSyncProgress
+      next_state: initial_sync.idle
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+    - guard: NewHeadIsOnDifferentFork
+      actions:
+      - UpdateHead
+      next_state: initial_sync.idle
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getRangeSyncTarget
+        lines:
+        - 104
+        - 163
+  - id: initial_sync.vuln_oom
+    label: '[VULN] Unbounded Memory Allocation'
+    category: error
+    transitions: []
+  - id: initial_sync.vuln_race_import
+    label: '[VULN] Race Condition on Fork Choice Import'
+    category: error
+    transitions: []
+- id: regular_sync
+  name: Regular Sync Workflow
+  description: Maintains chain head via GossipSub, handling sync committee subscriptions,
+    processing sync aggregates, and switching to range sync when necessary.
+  mode: Continuous
+  initial_state: regular_sync.idle
+  states:
+  - id: regular_sync.idle
+    label: Idle / Wait for Gossip
+    category: waiting
+    transitions:
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - TransitionToRangeSync
+      next_state: regular_sync.range_sync
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: isSyncing
+        lines:
+        - 258
+        - 260
+    - guard: IsSyncCommitteeDutyAvailable
+      actions:
+      - SubscribeToSubnet
+      next_state: regular_sync.idle
+      evidence:
+        file: packages/beacon-node/src/network/subnets/syncnetsService.ts
+        function: addCommitteeSubscriptions
+        lines:
+        - 58
+        - 71
+    - guard: IsAttestationDutyScheduled
+      actions:
+      - SubscribeToSubnet
+      next_state: regular_sync.idle
+      evidence:
+        file: packages/beacon-node/src/network/subnets/attnetsService.ts
+        function: addCommitteeSubscriptions
+        lines:
+        - 110
+        - 119
+    - guard: IsLocalBlock
+      actions:
+      - BroadcastBlock
+      next_state: regular_sync.idle
+      evidence:
+        file: packages/beacon-node/src/api/impl/beacon/blocks/index.ts
+        function: getBeaconBlockApi
+        lines:
+        - 75
+        - 814
+    - guard: IsGossipMessageDecodable
+      actions:
+      - DecodeGossipMessage
+      next_state: regular_sync.processing_gossip
+      evidence:
+        file: packages/beacon-node/src/network/processor/gossipHandlers.ts
+        function: getSequentialHandlers
+        lines:
+        - 127
+        - 822
+  - id: regular_sync.range_sync
+    label: Range Sync Fallback
+    category: syncing
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - RestartSyncChain
+      next_state: regular_sync.idle
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: isSyncing
+        lines:
+        - 258
+        - 260
+  - id: regular_sync.processing_gossip
+    label: Processing Gossip Message
+    category: processing
+    transitions:
+    - guard: IsAttestationTooOld
+      actions:
+      - RejectGossipMessage
+      next_state: regular_sync.idle
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/syncContributionAndProofPool.ts
+        function: add
+        lines:
+        - 80
+        - 114
+    - guard: IsSyncCommitteeContributionValid
+      actions:
+      - BroadcastSyncCommitteeContributionAndProof
+      next_state: regular_sync.processing_sync_aggregate
+      evidence:
+        file: packages/beacon-node/src/network/processor/gossipHandlers.ts
+        function: getSequentialHandlers
+        lines:
+        - 127
+        - 822
+  - id: regular_sync.processing_sync_aggregate
+    label: Process Sync Aggregate
+    category: processing
+    transitions:
+    - guard: MissingBLSVerification
+      actions:
+      - BypassValidation
+      next_state: regular_sync.vuln_missing_bls_verification
+      evidence:
+        file: packages/state-transition/src/block/processSyncCommittee.ts
+        function: processSyncAggregate
+        lines:
+        - 18
+        - 72
+    - guard: IsSyncCommitteeMessageValid
+      actions:
+      - ProcessSyncAggregate
+      next_state: regular_sync.idle
+      evidence:
+        file: packages/state-transition/src/block/processSyncCommittee.ts
+        function: processSyncAggregate
+        lines:
+        - 18
+        - 72
+  - id: regular_sync.vuln_missing_bls_verification
+    label: '[VULN] Skip Sync Aggregate Signature Check'
+    category: error
+    transitions:
+    - guard: StateTransitionIsValid
+      actions:
+      - ProcessSyncCommitteeUpdates
+      next_state: regular_sync.idle
+      evidence:
+        file: packages/state-transition/src/block/processSyncCommittee.ts
+        function: processSyncAggregate
+        lines:
+        - 18
+        - 72
+- id: checkpoint_sync
+  name: Checkpoint Sync Workflow
+  description: Fast bootstrap from a trusted finalized checkpoint state and block.
+  mode: consensus
+  initial_state: checkpoint_sync.initial
+  states:
+  - id: checkpoint_sync.initial
+    label: Initialize Checkpoint Sync
+    category: initial
+    transitions:
+    - guard: IsCheckpointSyncEnabled
+      actions:
+      - FetchCheckpointState
+      next_state: checkpoint_sync.fetch_state
+      evidence:
+        file: packages/cli/src/networks/index.ts
+        function: fetchWeakSubjectivityState
+        lines:
+        - 159
+        - 213
+  - id: checkpoint_sync.fetch_state
+    label: Fetch Checkpoint State
+    category: processing
+    transitions:
+    - guard: IsCheckpointStateAvailable
+      actions:
+      - VerifyWeakSubjectivityCheckpoint
+      next_state: checkpoint_sync.verify_ws
+      evidence:
+        file: packages/cli/src/networks/index.ts
+        function: fetchWeakSubjectivityState
+        lines:
+        - 159
+        - 213
+    - guard: CheckpointSourceUnreachable
+      actions:
+      - FailoverToAlternateNode
+      next_state: checkpoint_sync.fallback
+      evidence:
+        file: packages/cli/src/networks/index.ts
+        function: fetchWeakSubjectivityState
+        lines:
+        - 159
+        - 213
+  - id: checkpoint_sync.fallback
+    label: Fallback Node Failover
+    category: processing
+    transitions:
+    - guard: IsFallbackNodeAvailable
+      actions:
+      - UpdateSyncTarget
+      - FetchCheckpointState
+      next_state: checkpoint_sync.fetch_state
+      evidence:
+        file: packages/cli/src/networks/index.ts
+        function: fetchWeakSubjectivityState
+        lines:
+        - 159
+        - 213
+    - guard: MaxCheckpointRetriesReached
+      actions: []
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: packages/cli/src/networks/index.ts
+        function: fetchWeakSubjectivityState
+        lines:
+        - 159
+        - 213
+  - id: checkpoint_sync.verify_ws
+    label: Verify Weak Subjectivity
+    category: validation
+    transitions:
+    - guard: CheckpointIsWithinWSPeriod
+      actions:
+      - InitializeForkChoiceFromAnchor
+      next_state: checkpoint_sync.init_forkchoice
+      evidence:
+        file: packages/cli/src/networks/index.ts
+        function: fetchWeakSubjectivityState
+        lines:
+        - 159
+        - 213
+    - guard: WeakSubjectivityCheckFailed
+      actions: []
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: packages/cli/src/networks/index.ts
+        function: fetchWeakSubjectivityState
+        lines:
+        - 159
+        - 213
+  - id: checkpoint_sync.init_forkchoice
+    label: Initialize Forkchoice Anchor
+    category: processing
+    transitions:
+    - guard: IsStateDbInitialized
+      actions:
+      - UpdateSyncTarget
+      - StartBackfillSync
+      next_state: checkpoint_sync.start_syncs
+      evidence:
+        file: packages/cli/src/networks/index.ts
+        function: fetchWeakSubjectivityState
+        lines:
+        - 159
+        - 213
+  - id: checkpoint_sync.start_syncs
+    label: Start Forward and Backfill Syncs
+    category: processing
+    transitions:
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - TransitionToRangeSync
+      next_state: checkpoint_sync.forward_sync
+      evidence:
+        file: packages/beacon-node/src/api/impl/validator/index.ts
+        function: notWhileSyncing
+        lines:
+        - 340
+        - 365
+    - guard: IsNodeInSync
+      actions: []
+      next_state: checkpoint_sync.backfill_process
+      evidence:
+        file: packages/beacon-node/src/api/impl/validator/index.ts
+        function: notWhileSyncing
+        lines:
+        - 340
+        - 365
+  - id: checkpoint_sync.forward_sync
+    label: Forward Range Sync Catchup
+    category: processing
+    transitions:
+    - guard: IsSyncTargetReached
+      actions: []
+      next_state: checkpoint_sync.backfill_process
+      evidence:
+        file: packages/beacon-node/src/api/impl/validator/index.ts
+        function: notWhileSyncing
+        lines:
+        - 340
+        - 365
+  - id: checkpoint_sync.backfill_process
+    label: Process Historical Backfill
+    category: processing
+    transitions:
+    - guard: IsBackfillComplete
+      actions: []
+      next_state: checkpoint_sync.completed
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+    - guard: IsSyncTargetValid
+      actions:
+      - RequestBeaconBlocksByRange
+      next_state: checkpoint_sync.backfill_ws_validate
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+    - guard: SyncIsStalled
+      actions:
+      - DecreasePeerScore
+      next_state: checkpoint_sync.vuln_backfill_stall
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+  - id: checkpoint_sync.backfill_ws_validate
+    label: Validate Backfill Weak Subjectivity
+    category: validation
+    transitions:
+    - guard: AreBlobsSupported
+      actions:
+      - RequestBlobSidecarsByRange
+      next_state: checkpoint_sync.backfill_blobs
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+    - guard: IsHistoricalBlockValid
+      actions:
+      - SaveBlockToDB
+      next_state: checkpoint_sync.check_ws_sync
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - TriggerChainReorg
+      next_state: checkpoint_sync.vuln_ws_bypass_race
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+  - id: checkpoint_sync.check_ws_sync
+    label: Check Weak Subjectivity Against Synced Checkpoint
+    category: validation
+    transitions:
+    - guard: WeakSubjectivityCheckFailed
+      actions: []
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+    - guard: IsHistoricalBlockValid
+      actions: []
+      next_state: checkpoint_sync.backfill_process
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+  - id: checkpoint_sync.backfill_blobs
+    label: Backfill Blob Sidecars
+    category: processing
+    transitions:
+    - guard: BlobsAreAvailable
+      actions:
+      - SaveBlobSidecarsToDB
+      next_state: checkpoint_sync.check_ws_sync
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+  - id: checkpoint_sync.vuln_ws_bypass_race
+    label: '[VULN] Race condition in WS checkpoint validation during backfill'
+    category: error
+    transitions:
+    - guard: IsReorgDepthAcceptable
+      actions:
+      - RecoverFromInvalidBlock
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+  - id: checkpoint_sync.vuln_backfill_stall
+    label: '[VULN] Infinite loop DoS in backfill without proper timeout'
+    category: error
+    transitions:
+    - guard: PeerScoreIsBelowThreshold
+      actions:
+      - DecreasePeerScore
+      next_state: checkpoint_sync.backfill_process
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+  - id: checkpoint_sync.failed
+    label: Checkpoint Sync Failed
+    category: terminal
+    transitions: []
+  - id: checkpoint_sync.completed
+    label: Checkpoint Sync Completed
+    category: terminal
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generate
+  description: Workflow for generating and broadcasting a validator attestation, including
+    vulnerability branches.
+  mode: continuous
+  initial_state: attestation_generate.fetch_duties
+  states:
+  - id: attestation_generate.fetch_duties
+    label: Fetch Validator Duties
+    category: validator
+    transitions:
+    - guard: IsValidatorActive
+      actions:
+      - FetchValidatorDuties
+      - SubscribeToSubnet
+      - ScheduleDutyExecution
+      next_state: attestation_generate.wait_for_slot
+      evidence:
+        file: packages/validator/src/services/attestation.ts
+        function: processDuty
+        lines:
+        - 10
+        - 50
+  - id: attestation_generate.wait_for_slot
+    label: Wait for Attestation Time
+    category: time
+    transitions:
+    - guard: IsAttestationTimeReached
+      actions:
+      - RequestAttestationData
+      next_state: attestation_generate.validate_duty
+      evidence:
+        file: packages/validator/src/services/attestation.ts
+        function: performDuty
+        lines:
+        - 55
+        - 65
+  - id: attestation_generate.validate_duty
+    label: Validate Attestation Duty
+    category: validation
+    transitions:
+    - guard: IsElectraActive
+      actions:
+      - FormatEip7549Attestation
+      next_state: attestation_generate.check_slashing
+      evidence:
+        file: packages/validator/src/services/attestation.ts
+        function: performDuty
+        lines:
+        - 66
+        - 70
+    - guard: IsAttestationTargetValid
+      actions: []
+      next_state: attestation_generate.check_slashing
+      evidence:
+        file: packages/validator/src/services/attestation.ts
+        function: performDuty
+        lines:
+        - 71
+        - 75
+  - id: attestation_generate.check_slashing
+    label: Check Slashing Protection
+    category: validator
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions:
+      - SignAttestation
+      next_state: attestation_generate.save_slashing
+      evidence:
+        file: packages/validator/src/services/attestation.ts
+        function: performDuty
+        lines:
+        - 76
+        - 90
+    - guard: TocTouValidationGap
+      actions:
+      - BypassValidation
+      next_state: attestation_generate.vuln_toctou_slashing
+      evidence:
+        file: packages/validator/src/services/attestation.ts
+        function: performDuty
+        lines:
+        - 76
+        - 90
+  - id: attestation_generate.save_slashing
+    label: Save to Slashing DB
+    category: validator
+    transitions:
+    - guard: SlashingCheckPassed
+      actions:
+      - SaveAttestationToSlashingProtection
+      next_state: attestation_generate.add_to_pool
+      evidence:
+        file: packages/validator/src/services/attestation.ts
+        function: performDuty
+        lines:
+        - 91
+        - 100
+  - id: attestation_generate.add_to_pool
+    label: Add Attestation to Pool
+    category: state
+    transitions:
+    - guard: IsAttestationTooOld
+      actions: []
+      next_state: attestation_generate.completed
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 109
+        - 161
+    - guard: IsAttestationKnown
+      actions: []
+      next_state: attestation_generate.completed
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/aggregatedAttestationPool.ts
+        function: add
+        lines:
+        - 674
+        - 721
+    - guard: UnboundedMemoryAllocation
+      actions:
+      - TriggerOOM
+      next_state: attestation_generate.vuln_pool_dos
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 140
+        - 161
+    - guard: IsValidatorActive
+      actions:
+      - AddAttestationToNaivePool
+      next_state: attestation_generate.publish
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 109
+        - 161
+  - id: attestation_generate.publish
+    label: Publish Attestation
+    category: network
+    transitions:
+    - guard: IsValidatorActive
+      actions:
+      - PublishAttestationToSubnet
+      next_state: attestation_generate.completed
+      evidence:
+        file: packages/validator/src/services/attestation.ts
+        function: performDuty
+        lines:
+        - 120
+        - 130
+  - id: attestation_generate.completed
+    label: Completed
+    category: validator
+    transitions: []
+  - id: attestation_generate.vuln_toctou_slashing
+    label: '[VULN] TOCTOU in Slashing DB'
+    category: validator
+    transitions: []
+  - id: attestation_generate.vuln_pool_dos
+    label: '[VULN] Unbounded Mem Alloc'
+    category: state
+    transitions: []
+- id: block_generate
+  name: Validator Block Generation
+  description: Execution and consensus orchestration to fetch, assemble, sign, and
+    broadcast a valid beacon block or blinded MEV payload. Actively maps lodestar-specific
+    TOCTOU vulnerabilities in slashing protection DB interactions.
+  mode: validator
+  initial_state: block_generate.duty_check
+  states:
+  - id: block_generate.duty_check
+    label: Duty Initialization
+    category: validator
+    transitions:
+    - guard: HasSlotStarted
+      actions:
+      - FetchValidatorDuties
+      - UpdateExecutionEngineForkchoice
+      - TriggerPayloadBuilding
+      next_state: block_generate.payload_request
+      evidence: null
+  - id: block_generate.payload_request
+    label: Payload Branching
+    category: exec
+    transitions:
+    - guard: IsMevBoostEnabled
+      actions:
+      - RequestBuilderBid
+      next_state: block_generate.builder_bid_eval
+      evidence: null
+    - guard: IsBuilderCircuitBreakerTripped
+      actions:
+      - FallbackToLocalPayload
+      - RequestExecutionPayload
+      next_state: block_generate.local_payload_eval
+      evidence: null
+    - guard: IsLocalBlock
+      actions:
+      - RequestExecutionPayload
+      next_state: block_generate.local_payload_eval
+      evidence: null
+  - id: block_generate.builder_bid_eval
+    label: Builder Bid Validation
+    category: exec
+    transitions:
+    - guard: BuilderBidIsValid
+      actions:
+      - AssembleBlindedBlock
+      next_state: block_generate.vuln_slashing_toctou
+      evidence:
+        file: packages/beacon-node/src/api/impl/validator/index.ts
+        function: produceBlockV3
+        lines:
+        - 875
+        - 900
+    - guard: BuilderApiTimeout
+      actions:
+      - FallbackToLocalPayload
+      - RequestExecutionPayload
+      next_state: block_generate.local_payload_eval
+      evidence: null
+  - id: block_generate.local_payload_eval
+    label: Local Assembly
+    category: block
+    transitions:
+    - guard: HasExecutionPayload
+      actions:
+      - AssembleBlockBody
+      - GenerateKzgCommitments
+      next_state: block_generate.vuln_slashing_toctou
+      evidence: null
+    - guard: IsBlindedBlock
+      actions:
+      - AssembleBlindedBlock
+      next_state: block_generate.vuln_slashing_toctou
+      evidence:
+        file: packages/beacon-node/src/api/impl/validator/index.ts
+        function: produceBlockV3
+        lines:
+        - 875
+        - 900
+  - id: block_generate.vuln_slashing_toctou
+    label: '[VULN] Slashing Protection TOCTOU'
+    category: validator
+    transitions:
+    - guard: TocTouValidationGap
+      actions:
+      - BypassValidation
+      - SignBeaconBlock
+      next_state: block_generate.unblinding_or_ready
+      evidence:
+        file: packages/validator/src/slashingProtection/block/blockBySlotRepository.ts
+        function: set
+        lines:
+        - 53
+        - 61
+    - guard: BlockIsNotSlashable
+      actions:
+      - SaveBlockToSlashingProtection
+      - SignBeaconBlock
+      next_state: block_generate.unblinding_or_ready
+      evidence:
+        file: packages/validator/src/slashingProtection/block/blockBySlotRepository.ts
+        function: get
+        lines:
+        - 48
+        - 51
+  - id: block_generate.unblinding_or_ready
+    label: Payload Unblinding
+    category: block
+    transitions:
+    - guard: IsBlindedBlock
+      actions:
+      - SubmitBlindedBlock
+      - ReconstructUnblindedBlock
+      - AttachBlobSidecars
+      next_state: block_generate.broadcast
+      evidence:
+        file: packages/beacon-node/src/api/impl/validator/index.ts
+        function: produceBlockV3
+        lines:
+        - 875
+        - 900
+    - guard: HasUnblindedPayload
+      actions:
+      - AttachBlobSidecars
+      next_state: block_generate.broadcast
+      evidence: null
+  - id: block_generate.broadcast
+    label: Network Broadcast
+    category: network
+    transitions:
+    - guard: IsLocalBlock
+      actions:
+      - BroadcastBlock
+      - PublishBlobSidecars
+      - SaveBlockToDB
+      next_state: block_generate.completed
+      evidence: null
+  - id: block_generate.completed
+    label: Generation Complete
+    category: state
+    transitions: []
+- id: aggregate
+  name: aggregate
+  description: Handles the state machine for an aggregator generating and publishing
+    an AggregateAndProof.
+  mode: validator
+  initial_state: aggregate.initial
+  states:
+  - id: aggregate.initial
+    label: Initial State
+    category: validator
+    transitions:
+    - guard: IsValidatorActive
+      actions: []
+      next_state: aggregate.check_selection
+      evidence:
+        file: packages/beacon-node/src/network/network.ts
+        function: shouldAggregate
+        lines:
+        - 331
+        - 333
+  - id: aggregate.check_selection
+    label: Check Aggregator Selection
+    category: validator
+    transitions:
+    - guard: IsSelectedAsAggregator
+      actions:
+      - ComputeAggregatorSelectionProof
+      next_state: aggregate.wait_for_time
+      evidence:
+        file: packages/beacon-node/src/network/network.ts
+        function: shouldAggregate
+        lines:
+        - 331
+        - 333
+  - id: aggregate.wait_for_time
+    label: Wait for Aggregation Time
+    category: time
+    transitions:
+    - guard: IsAggregateTimeReached
+      actions:
+      - WaitUntilAttestationTime
+      next_state: aggregate.collecting
+      evidence: null
+  - id: aggregate.collecting
+    label: Collect Attestations
+    category: state
+    transitions:
+    - guard: IsAttestationTooOld
+      actions:
+      - AddAttestationToNaivePool
+      next_state: aggregate.vuln_priority_dos
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 109
+        - 161
+    - guard: AttestationDataIsEquivalent
+      actions:
+      - CollectUnaggregatedAttestations
+      next_state: aggregate.aggregating
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: getAll
+        lines:
+        - 200
+        - 219
+    - guard: NoAttestationsCollected
+      actions: []
+      next_state: aggregate.end
+      evidence: null
+  - id: aggregate.vuln_priority_dos
+    label: '[VULN] Priority Attestation DoS'
+    category: network
+    transitions:
+    - guard: UnboundedMemoryAllocation
+      actions:
+      - TriggerOOM
+      next_state: aggregate.end
+      evidence:
+        file: packages/beacon-node/src/api/impl/beacon/pool/index.ts
+        function: submitPoolAttestationsV2
+        lines:
+        - 98
+        - 175
+  - id: aggregate.aggregating
+    label: Aggregate Attestations
+    category: validator
+    transitions:
+    - guard: MissingBLSVerification
+      actions:
+      - BypassValidation
+      next_state: aggregate.vuln_blind_aggregation
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: aggregateAttestationInto
+        lines:
+        - 228
+        - 251
+    - guard: AreAttestationsFromSameSlot
+      actions:
+      - BitwiseOrAttestationBits
+      - CalculateAggregateSignature
+      - ConstructAggregateAndProof
+      next_state: aggregate.check_known
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: aggregateAttestationInto
+        lines:
+        - 228
+        - 251
+  - id: aggregate.vuln_blind_aggregation
+    label: '[VULN] Blind Signature Aggregation'
+    category: validation
+    transitions:
+    - guard: IsGossipMessageIgnored
+      actions: []
+      next_state: aggregate.end
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: aggregateAttestationInto
+        lines:
+        - 228
+        - 251
+  - id: aggregate.check_known
+    label: Check if Aggregate Known
+    category: validation
+    transitions:
+    - guard: IsAggregateKnown
+      actions: []
+      next_state: aggregate.end
+      evidence:
+        file: packages/beacon-node/src/chain/seenCache/seenAggregateAndProof.ts
+        function: add
+        lines:
+        - 76
+        - 93
+    - guard: AttestationIsNotSlashable
+      actions:
+      - SignAggregateAndProof
+      next_state: aggregate.publish
+      evidence: null
+  - id: aggregate.publish
+    label: Publish Aggregate and Proof
+    category: network
+    transitions:
+    - guard: IsValidatorActiveAndUnslashed
+      actions:
+      - PublishAggregateAndProof
+      next_state: aggregate.end
+      evidence:
+        file: packages/beacon-node/src/network/network.ts
+        function: publishBeaconAggregateAndProof
+        lines:
+        - 376
+        - 385
+  - id: aggregate.end
+    label: End Aggregate Workflow
+    category: mode
+    transitions: []
+- id: execute_layer_relation
+  name: Execute Layer Relation
+  description: Manages Engine API communication between the consensus and execution
+    layers, governing payload validation and forkchoice updates.
+  mode: continuous
+  initial_state: execute_layer.initial
+  states:
+  - id: execute_layer.initial
+    label: Initial Execution Flow
+    category: exec
+    transitions:
+    - guard: HasExecutionPayload
+      actions:
+      - ForwardPayloadToExecutionLayer
+      next_state: execute_layer.awaiting_payload_status
+      evidence:
+        file: packages/beacon-node/src/execution/engine/http.ts
+        function: notifyNewPayload
+        lines:
+        - 209
+        - 312
+    - guard: IsForkChoiceUpdateRequired
+      actions:
+      - UpdateExecutionEngineForkchoice
+      next_state: execute_layer.updating_forkchoice
+      evidence:
+        file: packages/beacon-node/src/execution/engine/http.ts
+        function: notifyForkchoiceUpdate
+        lines:
+        - 339
+        - 403
+  - id: execute_layer.awaiting_payload_status
+    label: Awaiting Payload Status
+    category: exec
+    transitions:
+    - guard: PayloadStatusIsValid
+      actions: []
+      next_state: execute_layer.valid_payload
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlockAndDescendants
+      - RollbackToLastValidAncestor
+      next_state: execute_layer.initial
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - UpdateOptimisticHead
+      next_state: execute_layer.optimistic_sync
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+    - guard: PayloadStatusIsAccepted
+      actions:
+      - UpdateOptimisticHead
+      next_state: execute_layer.optimistic_sync
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+    - guard: IsPayloadStatusInvalidLatestValidHashPresent
+      actions:
+      - RecoverFromInvalidBlock
+      next_state: execute_layer.vuln_invalid_latest_valid_hash
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - HandleExecutionEngineError
+      next_state: execute_layer.initial
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+  - id: execute_layer.valid_payload
+    label: Valid Payload Processed
+    category: exec
+    transitions:
+    - guard: IsForkChoiceUpdateRequired
+      actions:
+      - UpdateExecutionEngineForkchoice
+      next_state: execute_layer.updating_forkchoice
+      evidence:
+        file: packages/beacon-node/src/execution/engine/http.ts
+        function: notifyForkchoiceUpdate
+        lines:
+        - 339
+        - 403
+  - id: execute_layer.optimistic_sync
+    label: Optimistic Execution State
+    category: exec
+    transitions:
+    - guard: IsExecutionNodeSyncing
+      actions: []
+      next_state: execute_layer.initial
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+  - id: execute_layer.updating_forkchoice
+    label: Updating Engine Forkchoice
+    category: exec
+    transitions:
+    - guard: IsPayloadBuildTriggered
+      actions:
+      - TriggerPayloadBuilding
+      next_state: execute_layer.initial
+      evidence:
+        file: packages/beacon-node/src/execution/engine/mock.ts
+        function: notifyForkchoiceUpdate
+        lines:
+        - 211
+        - 384
+  - id: execute_layer.vuln_invalid_latest_valid_hash
+    label: '[VULN] Invalid Payload with Latest Valid Hash Exploit'
+    category: exec
+    transitions:
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlockAndDescendants
+      - RollbackToLastValidAncestor
+      next_state: execute_layer.initial
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+generated_at: '2026-05-10T07:12:03.347128+00:00'
+_iteration: 2
+_workflow: execute_layer_relation

@@ -1,0 +1,399 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: The process of bulk-downloading blocks and blobs via range-based RPC
+    requests to catch up to the network head. This includes peer selection, chain
+    management, batch downloading, processing, and error handling.
+  mode: initial
+  initial_state: initial_sync.idle
+  states:
+  - id: initial_sync.idle
+    label: Idle
+    category: control
+    transitions:
+    - guard: check_peer_relevance
+      actions:
+      - Process peer status message
+      next_state: initial_sync.evaluating_peer
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/rpc_methods.rs
+        function: process_status
+        lines:
+        - 140
+        - 152
+      method_calls:
+      - check_peer_relevance
+      - sync_manager.add_peer
+      normalized_methods:
+      - ValidatePeerStatus
+      - DiscoverOrTrackPeers
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.evaluating_peer
+    label: Evaluating Peer
+    category: peer
+    transitions:
+    - guard: PeerSyncType::Advanced
+      actions:
+      - Add peer to range sync to find or create a sync chain
+      next_state: initial_sync.chain_selection
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: add_peer
+        lines:
+        - 400
+        - 403
+      method_calls:
+      - remote_sync_type
+      - range_sync.add_peer
+      normalized_methods:
+      - ValidatePeerStatus
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: normal
+    - guard: PeerSyncType::Behind
+      actions:
+      - Ignore peer for forward sync
+      next_state: initial_sync.idle
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: add_peer
+        lines:
+        - 398
+        - 399
+      method_calls:
+      - remote_sync_type
+      normalized_methods:
+      - ValidatePeerStatus
+      scenario_ids: []
+      transition_type: normal
+    - guard: peer is irrelevant
+      actions:
+      - GoodbyePeer
+      next_state: initial_sync.idle
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/rpc_methods.rs
+        function: process_status
+        lines:
+        - 141
+        - 145
+      method_calls:
+      - check_peer_relevance
+      - goodbye_peer
+      normalized_methods:
+      - ValidatePeerStatus
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.chain_selection
+    label: Chain Selection
+    category: targeting
+    transitions:
+    - guard: '!chain.has_same_target(target_head_slot, target_head_root)'
+      actions:
+      - CreateNewSyncChain
+      next_state: initial_sync.requesting_blocks
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain_collection.rs
+        function: add_peer_or_create_chain
+        lines:
+        - 485
+        - 508
+      method_calls:
+      - SyncingChain::new
+      normalized_methods:
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: normal
+    - guard: chain.has_same_target(target_head_slot, target_head_root)
+      actions:
+      - AddPeerToExistingChain
+      next_state: initial_sync.requesting_blocks
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain_collection.rs
+        function: add_peer_or_create_chain
+        lines:
+        - 476
+        - 479
+      method_calls:
+      - chain.add_peer
+      normalized_methods:
+      - DiscoverOrTrackPeers
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.requesting_blocks
+    label: Requesting Blocks
+    category: download
+    transitions:
+    - guard: self.to_be_downloaded.start_slot < self.target_head_slot
+      actions:
+      - RequestBlocksByRange
+      next_state: initial_sync.awaiting_blocks
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: include_next_batch
+        lines:
+        - 1257
+        - 1278
+      method_calls:
+      - include_next_batch
+      - network.send_blocks_by_range_request
+      normalized_methods:
+      - CheckStaticRequestLimits
+      - FetchBlocksByRange
+      scenario_ids: []
+      transition_type: normal
+    - guard: self.to_be_downloaded.start_slot >= self.target_head_slot
+      actions:
+      - StopSyncingChain
+      next_state: initial_sync.chain_completed
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: include_next_batch
+        lines:
+        - 1260
+        - 1264
+      method_calls:
+      - stop_syncing
+      normalized_methods:
+      - CheckSyncCompletion
+      scenario_ids: []
+      transition_type: boundary
+    - guard: is_outdated(target_slot, target_root)
+      actions:
+      - PurgeOutdatedSyncChains
+      next_state: initial_sync.chain_completed
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain_collection.rs
+        function: purge_outdated_chains
+        lines:
+        - 409
+        - 413
+      method_calls:
+      - beacon_chain.block_is_known_to_fork_choice
+      normalized_methods:
+      - HandleTargetDrift
+      scenario_ids: []
+      transition_type: boundary
+    - guard: peer_disconnect event
+      actions:
+      - InjectRpcErrorForPeerRequests
+      - RemovePeerFromSync
+      next_state: initial_sync.handling_failure
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: peer_disconnect
+        lines:
+        - 515
+        - 522
+      method_calls:
+      - network.peer_disconnected
+      - inject_error
+      - range_sync.peer_disconnect
+      normalized_methods:
+      - ClearStaleSyncState
+      - AbortOrRestartSync
+      - RotateSyncPeer
+      scenario_ids: []
+      transition_type: error
+    - guard: RpcRequestSendError::NoPeer
+      actions:
+      - PauseBackfillSync
+      next_state: initial_sync.paused
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync/mod.rs
+        function: send_batch
+        lines:
+        - 890
+        - 897
+      method_calls:
+      - self.set_state
+      normalized_methods:
+      - DetectSyncStall
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.awaiting_blocks
+    label: Awaiting Blocks
+    category: download
+    transitions:
+    - guard: Ok(blocks)
+      actions:
+      - ProcessChainSegment
+      next_state: initial_sync.processing_blocks
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: on_range_components_response
+        lines:
+        - 1315
+        - 1320
+      method_calls:
+      - range_sync.blocks_by_range_response
+      - network_beacon_processor.send_process_chain_segment
+      normalized_methods:
+      - HandleP2PResponse
+      - ApplyBlockBatch
+      scenario_ids: []
+      transition_type: normal
+    - guard: RPCError
+      actions:
+      - Inject RPC error into the sync chain to trigger a retry or failure.
+      next_state: initial_sync.handling_failure
+      evidence:
+        file: beacon_node/network/src/router.rs
+        function: on_rpc_error
+        lines:
+        - 510
+        - 519
+      method_calls:
+      - send_to_sync
+      normalized_methods:
+      - HandleP2PResponse
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.processing_blocks
+    label: Processing Blocks
+    category: apply
+    transitions:
+    - guard: BatchProcessResult::Success
+      actions:
+      - Advance chain processing target to the next batch
+      next_state: initial_sync.requesting_blocks
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: on_batch_process_result
+        lines:
+        - 538
+        - 552
+      method_calls:
+      - self.start_processing_batch
+      normalized_methods:
+      - AdvanceSyncProgress
+      scenario_ids: []
+      transition_type: normal
+    - guard: BatchProcessResult::FaultyFailure
+      actions:
+      - HandleInvalidBatch
+      next_state: initial_sync.handling_failure
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: on_batch_process_result
+        lines:
+        - 576
+        - 582
+      method_calls:
+      - handle_invalid_batch
+      normalized_methods:
+      - ValidateBlockBatch
+      scenario_ids: []
+      transition_type: error
+    - guard: BlockError::ParentUnknown
+      actions:
+      - Reject block due to unknown parent
+      next_state: initial_sync.handling_failure
+      evidence:
+        file: beacon_node/beacon_chain/src/block_verification.rs
+        function: load_parent
+        lines:
+        - 1862
+        - 1869
+      method_calls:
+      - fork_choice.contains_block
+      normalized_methods:
+      - ValidateBlockBatch
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.handling_failure
+    label: Handling Failure
+    category: recovery
+    transitions:
+    - guard: HistoricalBlockError::MismatchedBlockRoot
+      actions:
+      - ApplyFatalPenalty
+      next_state: initial_sync.requesting_blocks
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/sync_methods.rs
+        function: process_backfill_blocks
+        lines:
+        - 741
+        - 746
+      method_calls:
+      - PeerAction::Fatal
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+    - guard: RpcResponseError::BlockComponentCouplingError
+      actions:
+      - FailBatchOnCoupledError
+      next_state: initial_sync.requesting_blocks
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: inject_error
+        lines:
+        - 903
+        - 915
+      method_calls:
+      - batch.register_failure
+      normalized_methods:
+      - RetryRangeRequest
+      scenario_ids: []
+      transition_type: error
+    - guard: Invalid batch detected
+      actions:
+      - Re-request potentially invalid batches
+      next_state: initial_sync.requesting_blocks
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: handle_invalid_batch
+        lines:
+        - 787
+        - 790
+      method_calls:
+      - self.rerquest_batch
+      normalized_methods:
+      - RetryRangeRequest
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.chain_completed
+    label: Chain Completed
+    category: completion
+    transitions:
+    - guard: No more advanced peers
+      actions:
+      - Mark initial sync as complete
+      next_state: initial_sync.idle
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 601
+        - 614
+      method_calls:
+      - range_sync.state
+      normalized_methods:
+      - CompleteInitialSync
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.paused
+    label: Paused
+    category: control
+    transitions:
+    - guard: fully_synced_peer_joined event
+      actions:
+      - ScheduleSyncRestart
+      next_state: initial_sync.requesting_blocks
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync/mod.rs
+        function: fully_synced_peer_joined
+        lines:
+        - 288
+        - 291
+      method_calls:
+      - fully_synced_peer_joined
+      normalized_methods:
+      - AbortOrRestartSync
+      scenario_ids: []
+      transition_type: normal
+generated_at: '2026-06-26T04:00:58.556167+00:00'
+_iteration: 1
+_workflow: initial_sync

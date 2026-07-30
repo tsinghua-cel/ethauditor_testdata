@@ -1,0 +1,320 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync State Machine
+  description: Executes initial bulk-download range synchronization.
+  mode: finalized_and_head
+  initial_state: initial_sync.wait_for_peers
+  states:
+  - id: initial_sync.wait_for_peers
+    label: Waiting for Peers
+    category: peer_gate
+    transitions:
+    - guard: IsActivePeersUnderTarget
+      actions:
+      - FindPeersToSync
+      - CreateSyncChain
+      next_state: initial_sync.fetch_batches
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain_collection.rs
+        function: add_peer_or_create_chain
+        lines:
+        - 456
+        - 516
+      method_calls:
+      - waitForMinimumPeers
+      - add_peer_or_create_chain
+      normalized_methods:
+      - WaitForSuitablePeers
+      - SelectSyncTarget
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.fetch_batches
+    label: Fetching Batches
+    category: download
+    transitions:
+    - guard: IsBlockNonInvalid
+      actions:
+      - ProcessRangeComponentsResponse
+      next_state: initial_sync.process_batches
+      evidence:
+        file: beacon_node/network/src/sync/batch.rs
+        function: to_blocks_by_range_request
+        lines:
+        - 426
+        - 434
+      method_calls:
+      - to_blocks_by_range_request
+      - to_data_columns_by_range_request
+      normalized_methods:
+      - FetchBlocksByRange
+      - FetchBlobSidecarsByRange
+      scenario_ids: []
+      transition_type: boundary
+    - guard: ShouldRetryBlocksAndBlobSidecarsByRangeRequest
+      actions:
+      - IncrementDownloadByRangeErrorMetric
+      next_state: initial_sync.retry_failed_batch
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: inject_error
+        lines:
+        - 892
+        - 997
+      method_calls:
+      - inject_error
+      - failed_peers
+      normalized_methods:
+      - RetryRangeRequest
+      - RotateSyncPeer
+      scenario_ids: []
+      transition_type: error
+    - guard: IsNoPeersAvailable
+      actions:
+      - StopPeerSync
+      next_state: initial_sync.wait_for_peers
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/range.rs
+        function: peer_disconnect
+        lines:
+        - 266
+        - 272
+      method_calls:
+      - peer_disconnected
+      - remove_peer
+      normalized_methods:
+      - DetectSyncStall
+      - RotateSyncPeer
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.process_batches
+    label: Processing Batches
+    category: apply
+    transitions:
+    - guard: IsBlockNonInvalid
+      actions:
+      - ImportBatches
+      - MarkBatchProcessingSuccess
+      next_state: initial_sync.fetch_batches
+      evidence:
+        file: beacon_node/network/src/network_beacon_processor/sync_methods.rs
+        function: process_chain_segment
+        lines:
+        - 533
+        - 603
+      method_calls:
+      - process_chain_segment
+      - on_batch_process_result
+      - include_next_batch
+      normalized_methods:
+      - ValidateBlockBatch
+      - ApplyBlockBatch
+      - AdvanceSyncProgress
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsBlobValidationFailure
+      actions:
+      - DownscorePeer
+      - ReportPeer
+      next_state: initial_sync.retry_failed_batch
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: handle_invalid_batch
+        lines:
+        - 776
+        - 820
+      method_calls:
+      - handle_invalid_batch
+      - reportPeer
+      normalized_methods:
+      - PenalizePeer
+      - AbortOrRestartSync
+      scenario_ids:
+      - invalid_batch_retry
+      - blob_inclusion_proof_failure
+      transition_type: error
+    - guard: IsSyncChainDone
+      actions:
+      - SetForwardSynced
+      next_state: initial_sync.complete
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: update_sync_state
+        lines:
+        - 600
+        - 740
+      method_calls:
+      - update_sync_state
+      - stop_syncing
+      normalized_methods:
+      - CheckSyncCompletion
+      - CompleteInitialSync
+      scenario_ids: []
+      transition_type: boundary
+  - id: initial_sync.retry_failed_batch
+    label: Retrying Failed Batch
+    category: recovery
+    transitions:
+    - guard: IsActivePeersUnderTarget
+      actions:
+      - SelectBestPeerToRetryBatch
+      next_state: initial_sync.fetch_batches
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: retry_partial_batch
+        lines:
+        - 1118
+        - 1164
+      method_calls:
+      - retry_partial_batch
+      - failed_peers
+      normalized_methods:
+      - RetryRangeRequest
+      - RotateSyncPeer
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsMaxBatchProcessingAttemptsExceeded
+      actions:
+      - DownscorePeer
+      next_state: initial_sync.wait_for_peers
+      evidence:
+        file: beacon_node/network/src/sync/custody_backfill_sync/mod.rs
+        function: fail_sync
+        lines:
+        - 1086
+        - 1107
+      method_calls:
+      - fail_sync
+      - remove_peer
+      normalized_methods:
+      - PenalizePeer
+      - AbortOrRestartSync
+      scenario_ids:
+      - invalid_batch_retry
+      transition_type: error
+  - id: initial_sync.complete
+    label: Sync Complete
+    category: completion
+    transitions: []
+generated_at: '2026-06-22T09:18:31.292000+00:00'
+guards:
+- name: IsActivePeersUnderTarget
+  category: peer
+  description: Determines if the current active peer count is below the target threshold.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ShouldRetryBlocksAndBlobSidecarsByRangeRequest
+  category: error
+  description: Checks if the current batch is incomplete and the request count has
+    not reached the maximum limit to allow retrying blocks and blob sidecars by range
+    request.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsBlockNonInvalid
+  category: validation
+  description: Checks if an unfinalized block is marked as non-invalid.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsBlobValidationFailure
+  category: validation
+  description: Detects whether a block synchronization error is caused by a failed
+    blob validation.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsSyncChainDone
+  category: boundary
+  description: Checks if all sync chain batches have successfully finished downloading
+    up to the target slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsNoPeersAvailable
+  category: peer
+  description: Checks if the list of available peers for initial sync is empty.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsMaxBatchProcessingAttemptsExceeded
+  category: error
+  description: Checks if the number of failed processing attempts for a batch has
+    exceeded the maximum allowed limit.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+actions:
+- name: ReportPeer
+  category: peer
+  description: Reports a peer with a penalty action or specific score update to the
+    peer manager for poor behavior or failure.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ProcessRangeComponentsResponse
+  category: network
+  description: Handles incoming range block components received from a peer request.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SetForwardSynced
+  category: mode
+  description: Updates the forward-synced status in the block sync service.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IncrementDownloadByRangeErrorMetric
+  category: error
+  description: Increments the metrics counter tracking download by range errors, recorded
+    by peer client type and error code.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: CreateSyncChain
+  category: peer
+  description: Creates a new SyncChain for a target sync type and epoch.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: DownscorePeer
+  category: peer
+  description: Reduces the peer's reputation score due to delivering invalid consensus
+    payloads like blocks or blobs.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ImportBatches
+  category: state
+  description: Imports finalized batches of historical blocks and blobs into the local
+    chain database.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: FindPeersToSync
+  category: peer
+  description: Finds potential peers to synchronize with, filtering out busy peers
+    and optionally blacklisted peers.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: MarkBatchProcessingSuccess
+  category: state
+  description: Flags a batch as successfully processed after validating its blocks.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SelectBestPeerToRetryBatch
+  category: peer
+  description: Selects the optimal peer to retry downloading a sync batch based on
+    status and requests.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: StopPeerSync
+  category: peer
+  description: Stops the synchronization manager's interaction with the specific peer
+    context.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null

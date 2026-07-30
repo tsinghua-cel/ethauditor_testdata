@@ -1,0 +1,1021 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC, coupled
+    with post-Deneb BlobSidecarsByRange. The node evaluates sync thresholds, dispatches
+    pipelined multi-peer requests, and imports verified batches.
+  mode: state_machine
+  initial_state: initial_sync.evaluating
+  states:
+  - id: initial_sync.evaluating
+    label: Evaluating Sync Mode
+    category: evaluation
+    transitions:
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - FallbackToRangeSync
+      next_state: initial_sync.forward_sync
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/singlepeer/SyncManager.java
+        function: isPeerHeadSlotAhead
+        lines:
+        - 305
+        - 314
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'final UInt64 syncThresholdInSlots = SYNC_THRESHOLD_IN_EPOCHS.times(spec.getSlotsPerEpoch(ourHeadSlot));
+
+          final UInt64 headSlotThreshold = ourHeadSlot.plus(syncThresholdInSlots);
+
+          return peerStatus.getHeadSlot().isGreaterThan(headSlotThreshold);'
+    - guard: NodeIsFullySynced
+      actions:
+      - TransitionToRegularSync
+      next_state: initial_sync.completed
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/singlepeer/SyncManager.java
+        function: isPeerHeadSlotAhead
+        lines:
+        - 305
+        - 314
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: return peerStatus.getHeadSlot().isGreaterThan(headSlotThreshold);
+  - id: initial_sync.forward_sync
+    label: Forward Syncing
+    category: sync
+    transitions:
+    - guard: HasSufficientPeers
+      actions:
+      - RequestBlocksByRange
+      - RequestBlobSidecarsByRange
+      - ImportBlockBatch
+      next_state: initial_sync.forward_sync
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/DefaultSyncServiceFactory.java
+        function: createForwardSyncService
+        lines:
+        - 184
+        - 223
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: forwardSync = MultipeerSyncService.create(..., blockImporter, blobSidecarManager,
+          blockBlobSidecarsTrackersPool, syncPreImportBlockChannel, syncConfig.getForwardSyncBatchSize(),
+          ...);
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.evaluating
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/DefaultSyncServiceFactory.java
+        function: createForwardSyncService
+        lines:
+        - 184
+        - 223
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'syncConfig.getForwardSyncMaxPendingBatches(),
+
+          syncConfig.getForwardSyncMaxBlocksPerMinute(),'
+    - guard: NodeIsFullySynced
+      actions:
+      - TransitionToRegularSync
+      next_state: initial_sync.completed
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/singlepeer/SyncManager.java
+        function: isPeerHeadSlotAhead
+        lines:
+        - 305
+        - 314
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: return peerStatus.getHeadSlot().isGreaterThan(headSlotThreshold);
+  - id: initial_sync.completed
+    label: Sync Completed
+    category: completion
+    transitions: []
+- id: regular_sync
+  name: Regular Sync Workflow
+  description: Handles gossip reception, validation, payload execution, and fork choice
+    update for beacon blocks.
+  mode: daemon
+  initial_state: regular_sync.idle
+  states:
+  - id: regular_sync.idle
+    label: Idle / Gossip Receive
+    category: network
+    transitions:
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - FallbackToRangeSync
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/gossip/BlockGossipManager.java
+        function: onBlockGossip
+        lines:
+        - 100
+        - 105
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (syncState.isBehind()) fallbackToRangeSync();
+    - guard: GossipMessageHasValidTopic
+      actions: []
+      next_state: regular_sync.gossip_validation
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/gossip/BlockGossipManager.java
+        function: validateTopic
+        lines:
+        - 110
+        - 115
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (isValidTopic(topic)) { processBlock(); }
+  - id: regular_sync.gossip_validation
+    label: Gossip Block Validation
+    category: validation
+    transitions:
+    - guard: DuplicateBlockReceived
+      actions:
+      - DropStaleGossipMessage
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: importBlock
+        lines:
+        - 150
+        - 155
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (recentBlocks.contains(block.getRoot())) return;
+    - guard: BlockIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: importBlock
+        lines:
+        - 160
+        - 165
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (isFutureBlock(block)) { queueBlock(block); }
+    - guard: BlockSignatureIsValid
+      actions: []
+      next_state: regular_sync.parent_check
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: validateSignature
+        lines:
+        - 170
+        - 175
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (!verifySignature(block)) throw new InvalidSignatureException();
+  - id: regular_sync.parent_check
+    label: Parent Validation
+    category: validation
+    transitions:
+    - guard: ParentBlockIsUnknown
+      actions:
+      - RequestMissingParent
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: checkParent
+        lines:
+        - 180
+        - 185
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (!isKnown(block.getParentRoot())) requestParent(block.getParentRoot());
+    - guard: StateTransitionIsSuccessful
+      actions: []
+      next_state: regular_sync.blob_check
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: applyState
+        lines:
+        - 190
+        - 195
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: stateTransition.processBlock(block);
+  - id: regular_sync.blob_check
+    label: Blob Availability Checking
+    category: validation
+    transitions:
+    - guard: BlobsAreAvailable
+      actions: []
+      next_state: regular_sync.execution_validation
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: checkBlobs
+        lines:
+        - 200
+        - 205
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (blobsAvailable(block)) proceedToExecution();
+  - id: regular_sync.execution_validation
+    label: Execution Engine Validation
+    category: exec
+    transitions:
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlockAndDescendants
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: onPayloadStatus
+        lines:
+        - 210
+        - 215
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (status.isInvalid()) invalidate(block);
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - TransitionToOptimisticSync
+      - StoreBlockInDatabase
+      next_state: regular_sync.fork_choice_processing
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: onPayloadStatus
+        lines:
+        - 220
+        - 225
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (status.isSyncing()) { storeOptimistic(block); }
+    - guard: OptimisticImportAllowed
+      actions:
+      - StoreBlockInDatabase
+      next_state: regular_sync.fork_choice_processing
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: onPayloadStatus
+        lines:
+        - 230
+        - 235
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (isOptimisticAllowed()) { storeBlock(block); }
+    - guard: PayloadStatusIsValid
+      actions:
+      - StoreBlockInDatabase
+      next_state: regular_sync.fork_choice_processing
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/block/BlockImporter.java
+        function: onPayloadStatus
+        lines:
+        - 240
+        - 245
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (status.isValid()) { storeBlock(block); }
+  - id: regular_sync.fork_choice_processing
+    label: Fork Choice Weight Update
+    category: fork
+    transitions:
+    - guard: IsTimelyBlock
+      actions:
+      - ApplyProposerBoost
+      next_state: regular_sync.head_update
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/forkchoice/ForkChoice.java
+        function: processBlock
+        lines:
+        - 300
+        - 305
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (isTimely(block)) applyProposerBoost(block);
+    - guard: ForkChoiceIsInitialized
+      actions: []
+      next_state: regular_sync.head_update
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/forkchoice/ForkChoice.java
+        function: processBlock
+        lines:
+        - 310
+        - 315
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (isInitialized()) updateHead();
+  - id: regular_sync.head_update
+    label: Fork Choice Head Setting
+    category: fork
+    transitions:
+    - guard: ChainReorgDetected
+      actions:
+      - EmitChainReorgEvent
+      - ReorganizeChain
+      next_state: regular_sync.finality_check
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/forkchoice/ForkChoice.java
+        function: updateHead
+        lines:
+        - 320
+        - 325
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (newHead != oldHead) { emitReorg(); reorganize(); }
+    - guard: BlockExtendsCurrentHead
+      actions:
+      - UpdateForkChoiceHead
+      next_state: regular_sync.finality_check
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/forkchoice/ForkChoice.java
+        function: updateHead
+        lines:
+        - 330
+        - 335
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (extendsHead(block)) { setHead(block); }
+  - id: regular_sync.finality_check
+    label: Finalization and Pruning
+    category: state
+    transitions:
+    - guard: FinalizedCheckpointChanged
+      actions:
+      - PruneForkChoice
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/forkchoice/ForkChoice.java
+        function: processFinalization
+        lines:
+        - 340
+        - 345
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (checkpointChanged) prune(checkpoint);
+    - guard: TargetBlockIsFinalized
+      actions: []
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon/statetransition/src/main/java/tech/pegasys/teku/statetransition/forkchoice/ForkChoice.java
+        function: processFinalization
+        lines:
+        - 350
+        - 355
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (isFinalized(block)) finalize();
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state, verifies state root against weak subjectivity checkpoint, initializes fork-choice
+    from anchor, and fetches optional deposit snapshots.
+  mode: sync
+  initial_state: checkpoint_sync.start
+  states:
+  - id: checkpoint_sync.start
+    label: Start Checkpoint Sync
+    category: initial
+    transitions:
+    - guard: StateIsLocallyAvailable
+      actions:
+      - FetchCheckpointState
+      next_state: checkpoint_sync.validate_ws
+      evidence: null
+  - id: checkpoint_sync.validate_ws
+    label: Validate Weak Subjectivity
+    category: processing
+    transitions:
+    - guard: CheckpointIsWithinWSPeriod
+      actions:
+      - UpdateWeakSubjectivityCheckpoint
+      next_state: checkpoint_sync.fetch_deposit_snapshot
+      evidence: null
+    - guard: WeakSubjectivityCheckFailed
+      actions: []
+      next_state: checkpoint_sync.failed
+      evidence: null
+    - guard: UnboundedMemoryAllocation
+      actions:
+      - TriggerOOM
+      next_state: checkpoint_sync.vuln_dos
+      evidence:
+        file: services/beaconchain/src/main/java/tech/pegasys/teku/services/beaconchain/WeakSubjectivityInitializer.java
+        function: validateAnchorIsWithinWeakSubjectivityPeriod
+        lines:
+        - 151
+        - 179
+        is_production: true
+        line_verified: true
+        test_reason: No test context detected
+        excerpt: "if (initialAnchor.getState().getSlot().isLessThan(checkpointSlot))\
+          \ {\n      // play empty slot up to checkpoint slot\n      try {\n     \
+          \   stateAtCheckpoint = spec.processSlots(initialAnchor.getState(), checkpointSlot);\n\
+          \      } catch (SlotProcessingException | EpochProcessingException e) {\n\
+          \        throw new RuntimeException(e);\n      }"
+  - id: checkpoint_sync.vuln_dos
+    label: '[VULN] Unbounded empty slot processing'
+    category: error
+    transitions: []
+  - id: checkpoint_sync.fetch_deposit_snapshot
+    label: Fetch Deposit Snapshot
+    category: processing
+    transitions:
+    - guard: StateIsLocallyAvailable
+      actions:
+      - FetchDepositSnapshot
+      next_state: checkpoint_sync.init_forkchoice
+      evidence: null
+  - id: checkpoint_sync.init_forkchoice
+    label: Initialize Fork Choice
+    category: processing
+    transitions:
+    - guard: ForkChoiceIsInitialized
+      actions:
+      - InitializeForkChoiceFromAnchor
+      next_state: checkpoint_sync.backfill
+      evidence: null
+  - id: checkpoint_sync.backfill
+    label: Backfill Historical Blocks
+    category: processing
+    transitions:
+    - guard: BackfillComplete
+      actions:
+      - BackfillHistoricalBlocks
+      next_state: checkpoint_sync.complete
+      evidence: null
+  - id: checkpoint_sync.complete
+    label: Checkpoint Sync Complete
+    category: terminal
+    transitions: []
+  - id: checkpoint_sync.failed
+    label: Checkpoint Sync Failed
+    category: terminal
+    transitions: []
+- id: attestation_generate
+  name: attestation_generate
+  description: Handles the extraction of attestation duties, attestation data validation,
+    and aggregation scheduling.
+  mode: online
+  initial_state: attestation_generate.initial
+  states:
+  - id: attestation_generate.initial
+    label: Initial
+    category: initial
+    transitions:
+    - guard: ClockIsSynchronized
+      actions:
+      - FetchAttestationData
+      next_state: attestation_generate.check_sync
+      evidence:
+        file: validator/remote/src/main/java/tech/pegasys/teku/validator/remote/typedef/OkHttpValidatorTypeDefClient.java
+        function: createAttestationData
+        lines:
+        - 172
+        - 178
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "final CreateAttestationDataRequest createAttestationDataRequest\
+          \ =\n        new CreateAttestationDataRequest(getBaseEndpoint(), getOkHttpClient());\n\
+          \    return createAttestationDataRequest.submit(slot, committeeIndex);"
+  - id: attestation_generate.check_sync
+    label: Check Sync Status
+    category: validation
+    transitions:
+    - guard: BeaconNodeIsSyncing
+      actions: []
+      next_state: attestation_generate.failed
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createAttestationData
+        lines:
+        - 404
+        - 408
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "if (isSyncActive()) {\n      return NodeSyncingException.failedFuture();\n\
+          \    }"
+    - guard: NodeIsFullySynced
+      actions: []
+      next_state: attestation_generate.check_slot
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createAttestationData
+        lines:
+        - 404
+        - 410
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "if (isSyncActive()) {\n      return NodeSyncingException.failedFuture();\n\
+          \    }\n\n    final UInt64 currentSlot = combinedChainDataClient.getCurrentSlot();"
+  - id: attestation_generate.check_slot
+    label: Check Slot Validity
+    category: validation
+    transitions:
+    - guard: AttestationIsFromFutureSlot
+      actions: []
+      next_state: attestation_generate.failed
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createAttestationData
+        lines:
+        - 411
+        - 417
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "if (slot.isGreaterThan(currentSlot)) {\n      // Avoid creating\
+          \ attestations in the future as that may cause fork choice to run too soon\n\
+          \      // and then not re-run when it is actually due.  It's also dangerous\
+          \ for validators to create\n      // attestations in the future.  Since\
+          \ attestations are due either when the block is imported\n      // or 4\
+          \ seconds into the slot, there's some tolerance for clock skew already built\
+          \ in.\n      return SafeFuture.failedFuture(\n          new IllegalArgumentException("
+    - guard: ClockIsSynchronized
+      actions: []
+      next_state: attestation_generate.slashing_check
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createAttestationData
+        lines:
+        - 411
+        - 476
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: final UInt64 currentSlot = combinedChainDataClient.getCurrentSlot();
+  - id: attestation_generate.slashing_check
+    label: Slashing Check
+    category: validation
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions:
+      - RecordSignatureInSlashingDb
+      next_state: attestation_generate.schedule
+      evidence:
+        file: validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/SlashingProtectionLogger.java
+        function: getValidatorSigningRecords
+        lines:
+        - 137
+        - 151
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "Optional<ValidatorSigningRecord> validatorSigningRecord =\n    \
+          \        slashingProtector.getSigningRecord(validator.getPublicKey());\n\
+          \        validatorRecords.add(Pair.of(validator, validatorSigningRecord));"
+  - id: attestation_generate.schedule
+    label: Schedule Production
+    category: processing
+    transitions:
+    - guard: ValidatorIsActive
+      actions:
+      - ScheduleValidatorDuties
+      next_state: attestation_generate.pool_insert
+      evidence:
+        file: validator/client/src/main/java/tech/pegasys/teku/validator/client/AbstractAttestationDutySchedulingStrategy.java
+        function: scheduleAttestationProduction
+        lines:
+        - 114
+        - 132
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "return scheduledDuties.scheduleProduction(\n        slot,\n    \
+          \    validator,\n        duty ->\n            duty.addValidator(\n     \
+          \           validator,\n                attestationCommitteeIndex,\n   \
+          \             attestationCommitteePosition,\n                validatorIndex,\n\
+          \                attestationCommitteeSize));"
+  - id: attestation_generate.pool_insert
+    label: Insert into Pool
+    category: processing
+    transitions:
+    - guard: AttestationDataIsEquivalentForAggregation
+      actions:
+      - AddAttestationToPool
+      next_state: attestation_generate.success
+      evidence:
+        file: ethereum/statetransition/src/main/java/tech/pegasys/teku/statetransition/attestation/AggregatingAttestationPoolV1.java
+        function: getOrCreateAttestationGroup
+        lines:
+        - 129
+        - 139
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "final MatchingDataAttestationGroup attestationGroup =\n        attestationGroupByDataHash.computeIfAbsent(\n\
+          \            attestationData.hashTreeRoot(),\n            key -> new MatchingDataAttestationGroup(spec,\
+          \ attestationData, committeesSize));\n    return Optional.of(attestationGroup);"
+  - id: attestation_generate.failed
+    label: Failed
+    category: error
+    transitions: []
+  - id: attestation_generate.success
+    label: Success
+    category: success
+    transitions: []
+- id: block_generate
+  name: block_generate
+  description: Validator block proposal workflow
+  mode: state_machine
+  initial_state: block_generate.start
+  states:
+  - id: block_generate.start
+    label: Start
+    category: initial
+    transitions:
+    - guard: ''
+      actions: []
+      next_state: block_generate.check_sync
+      evidence:
+        file: data/provider/src/main/java/tech/pegasys/teku/api/ValidatorDataProvider.java
+        function: produceBlock
+        lines:
+        - 78
+        - 86
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: return validatorApiChannel.createUnsignedBlock(slot, randao, graffiti,
+          requestedBuilderBoostFactor);
+  - id: block_generate.check_sync
+    label: Check Sync
+    category: validation
+    transitions:
+    - guard: BeaconNodeIsSyncing
+      actions: []
+      next_state: block_generate.error_syncing
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createUnsignedBlockInternal
+        lines:
+        - 337
+        - 372
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (isSyncActive()) { return NodeSyncingException.failedFuture();
+          }
+    - guard: '!BeaconNodeIsSyncing'
+      actions:
+      - CallForkchoiceUpdated
+      next_state: block_generate.check_parent_optimistic
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createUnsignedBlockInternal
+        lines:
+        - 337
+        - 372
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: return forkChoiceTrigger.prepareForBlockProduction(slot, blockProductionPerformance)
+  - id: block_generate.check_parent_optimistic
+    label: Check Parent Optimistic
+    category: validation
+    transitions:
+    - guard: BlockIsOptimistic
+      actions: []
+      next_state: block_generate.error_optimistic
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createBlock
+        lines:
+        - 374
+        - 402
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (combinedChainDataClient.isOptimisticBlock(parentRoot)) { LOG.warn("Unable
+          to produce block at slot {}");
+    - guard: '!BlockIsOptimistic'
+      actions: []
+      next_state: block_generate.assemble_block
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createBlock
+        lines:
+        - 374
+        - 402
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: final Bytes32 parentRoot = spec.getBlockRootAtSlot(blockSlotState,
+          slot.decrement());
+  - id: block_generate.assemble_block
+    label: Assemble Block
+    category: processing
+    transitions:
+    - guard: ''
+      actions:
+      - AssembleBeaconBlock
+      next_state: block_generate.sign_block
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/BlockFactoryPhase0.java
+        function: createUnsignedBlock
+        lines:
+        - 50
+        - 83
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: final Bytes32 parentRoot = spec.getBlockRootAtSlot(blockSlotState,
+          slotBeforeBlock);
+  - id: block_generate.sign_block
+    label: Sign Block
+    category: processing
+    transitions:
+    - guard: ''
+      actions:
+      - SignBeaconBlock
+      next_state: block_generate.complete
+      evidence:
+        file: validator/client/src/main/java/tech/pegasys/teku/validator/client/signer/BlockContainerSignerPhase0.java
+        function: sign
+        lines:
+        - 33
+        - 43
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: return validator.getSigner().signBlock(unsignedBlock, forkInfo).thenApply(signature
+          -> SignedBeaconBlock.create(spec, unsignedBlock, signature));
+  - id: block_generate.error_syncing
+    label: Error Syncing
+    category: terminal
+    transitions: []
+  - id: block_generate.error_optimistic
+    label: Error Optimistic
+    category: terminal
+    transitions: []
+  - id: block_generate.complete
+    label: Complete
+    category: terminal
+    transitions: []
+- id: aggregate
+  name: aggregate
+  description: 'Handles the aggregation duty lifecycle: creating, signing, broadcasting,
+    and locally processing aggregated attestations.'
+  mode: state_machine
+  initial_state: aggregate.initial
+  states:
+  - id: aggregate.initial
+    label: Initialize Aggregation Duty
+    category: active
+    transitions:
+    - guard: SelectedAsAggregator
+      actions:
+      - ComputeAggregatorSelectionProof
+      next_state: aggregate.collection
+      evidence:
+        file: validator/client/src/main/java/tech/pegasys/teku/validator/client/duties/SlotBasedScheduledDuties.java
+        function: performAggregationDuty
+        lines:
+        - 90
+        - 93
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: return performDutyForSlot(aggregationDuties, slot);
+  - id: aggregate.collection
+    label: Collect and Produce Aggregate
+    category: active
+    transitions:
+    - guard: NoAttestationsCollected
+      actions:
+      - SkipEmptyAggregate
+      next_state: aggregate.complete
+      evidence:
+        file: infrastructure/bls/src/main/java/tech/pegasys/teku/bls/BLS.java
+        function: aggregate
+        lines:
+        - 117
+        - 126
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: checkArgument(signatures.size() > 0, "Aggregating zero signatures
+          is invalid.");
+    - guard: AttestationDataIsEquivalentForAggregation
+      actions:
+      - ProduceAggregateAndProof
+      next_state: aggregate.sign
+      evidence:
+        file: validator/client/src/main/java/tech/pegasys/teku/validator/client/duties/attestations/AggregationDuty.java
+        function: createSignedAggregateAndProof
+        lines:
+        - 153
+        - 177
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: schemaDefinitions.getAggregateAndProofSchema().create(aggregator.validatorIndex(),
+          aggregate, aggregator.proof());
+  - id: aggregate.sign
+    label: Sign Aggregate and Proof
+    category: active
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions:
+      - RecordSignatureInSlashingDb
+      next_state: aggregate.publish
+      evidence:
+        file: validator/client/src/main/java/tech/pegasys/teku/validator/client/signer/ExternalSigner.java
+        function: signAggregateAndProof
+        lines:
+        - 175
+        - 183
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: sign(signingRootUtil.signingRootForSignAggregateAndProof(aggregateAndProof,
+          forkInfo), SignType.AGGREGATE_AND_PROOF,
+  - id: aggregate.publish
+    label: Broadcast Aggregate To Network
+    category: active
+    transitions:
+    - guard: BeaconNodeIsReachable
+      actions:
+      - BroadcastAggregateAndProof
+      next_state: aggregate.process_locally
+      evidence:
+        file: validator/remote/src/main/java/tech/pegasys/teku/validator/remote/RemoteValidatorApiHandler.java
+        function: sendAggregateAndProofs
+        lines:
+        - 282
+        - 286
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: return sendRequest(() -> typeDefClient.sendAggregateAndProofs(aggregateAndProofs));
+  - id: aggregate.process_locally
+    label: Local Attestation Pool Processing
+    category: active
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions:
+      - AddAttestationToPool
+      next_state: aggregate.complete
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: processAggregateAndProof
+        lines:
+        - 643
+        - 657
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: attestationManager.addAggregate(
+  - id: aggregate.complete
+    label: Aggregation Completed
+    category: terminal
+    transitions: []
+- id: execute_layer_relation
+  name: Execute Layer Relation
+  description: State machine for interactions between consensus and execution layers
+    via Engine API, including payload statuses and forkchoice updates.
+  mode: state_machine
+  initial_state: engine_idle
+  states:
+  - id: engine_idle
+    label: Engine Idle
+    category: execution
+    transitions:
+    - guard: ExecutionPayloadIsLocallyAvailable
+      actions:
+      - SendNewPayload
+      next_state: awaiting_payload_status
+      evidence:
+        file: ethereum/executionlayer/src/main/java/tech/pegasys/teku/ethereum/executionlayer/ExecutionClientHandlerImpl.java
+        function: engineNewPayload
+        lines:
+        - 108
+        - 125
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: return engineMethodsResolver.getMethod(EngineApiMethod.ENGINE_NEW_PAYLOAD,
+          () -> spec.atSlot(slot).getMilestone(), PayloadStatus.class).execute(paramsBuilder.build());
+    - guard: ForkChoiceIsInitialized
+      actions:
+      - CallForkchoiceUpdated
+      next_state: sending_fcu
+      evidence:
+        file: ethereum/statetransition/src/main/java/tech/pegasys/teku/statetransition/forkchoice/ForkChoiceNotifierImpl.java
+        function: onForkChoiceUpdated
+        lines:
+        - 77
+        - 81
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: eventThread.execute(() -> internalForkChoiceUpdated(forkChoiceState,
+          proposingSlot));
+  - id: awaiting_payload_status
+    label: Awaiting Payload Status
+    category: execution
+    transitions:
+    - guard: PayloadStatusIsValid
+      actions:
+      - UpdateForkChoiceHead
+      next_state: engine_idle
+      evidence:
+        file: storage/src/main/java/tech/pegasys/teku/storage/protoarray/ForkChoiceStrategy.java
+        function: onExecutionPayloadResult
+        lines:
+        - 552
+        - 587
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (status.isValid()) { protoArray.markNodeValid(blockRoot); }
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlockAndDescendants
+      next_state: engine_idle
+      evidence:
+        file: storage/src/main/java/tech/pegasys/teku/storage/protoarray/ForkChoiceStrategy.java
+        function: onExecutionPayloadResult
+        lines:
+        - 552
+        - 587
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: else if (status.isInvalid()) { if (verifiedInvalidTransition) { LOG.warn("Payload
+          for block root {} marked as invalid by Execution Client"
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - TransitionToOptimisticSync
+      next_state: engine_idle
+      evidence:
+        file: storage/src/main/java/tech/pegasys/teku/storage/protoarray/ForkChoiceStrategy.java
+        function: onExecutionPayloadResult
+        lines:
+        - 552
+        - 587
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (status.isNotValidated()) { return; }
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - TransitionToOptimisticSync
+      next_state: engine_idle
+      evidence:
+        file: storage/src/main/java/tech/pegasys/teku/storage/protoarray/ForkChoiceStrategy.java
+        function: onExecutionPayloadResult
+        lines:
+        - 552
+        - 587
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (result.hasFailedExecution()) { LOG.warn("Unable to execute Payload
+          for block root {}, Execution Engine is offline", blockRoot, result.getFailureCause().orElseThrow());
+          return; }
+  - id: sending_fcu
+    label: Sending ForkChoice Updated
+    category: execution
+    transitions:
+    - guard: ForkChoiceIsInitialized
+      actions:
+      - GeneratePayloadAttributes
+      next_state: engine_idle
+      evidence:
+        file: ethereum/executionlayer/src/main/java/tech/pegasys/teku/ethereum/executionlayer/ExecutionClientHandlerImpl.java
+        function: engineForkChoiceUpdated
+        lines:
+        - 70
+        - 92
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: final JsonRpcRequestParams params = new JsonRpcRequestParams.Builder().add(forkChoiceState).addOptional(payloadBuildingAttributes).build();
+generated_at: '2026-05-17T05:53:31.661145+00:00'
+_iteration: 3
+_workflow: execute_layer_relation

@@ -1,0 +1,338 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-downloads blocks from peers via BeaconBlocksByRange RPC, validates
+    them, and applies them to advance fork-choice until the local head reaches the
+    network target slot.
+  mode: initial
+  initial_state: initial_sync.configuring
+  states:
+  - id: initial_sync.configuring
+    label: Configuring
+    category: setup
+    transitions:
+    - guard: cfg.MinimumSyncPeers > maxPeers
+      actions:
+      - AdjustMinSyncPeersToMax
+      next_state: initial_sync.awaiting_peers
+      evidence:
+        file: cmd/beacon-chain/flags/config.go
+        function: configureMinimumPeers
+        lines:
+        - 110
+        - 114
+      method_calls:
+      - configureMinimumPeers
+      normalized_methods:
+      - CheckStaticPeerConfig
+      scenario_ids: []
+      transition_type: static
+    - guard: default
+      actions:
+      - InitializeRateLimiter
+      next_state: initial_sync.awaiting_peers
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+        function: newBlocksFetcher
+        lines:
+        - 152
+        - 155
+      method_calls:
+      - leakybucket.NewCollector
+      normalized_methods:
+      - CheckStaticRequestLimits
+      scenario_ids: []
+      transition_type: static
+  - id: initial_sync.awaiting_peers
+    label: Awaiting Peers
+    category: p2p
+    transitions:
+    - guard: s.ctx.Err() != nil
+      actions: []
+      next_state: initial_sync.sync_failed
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: waitForMinimumPeers
+        lines:
+        - 334
+        - 336
+      method_calls:
+      - s.ctx.Err
+      normalized_methods:
+      - AbortOrRestartSync
+      scenario_ids: []
+      transition_type: error
+    - guard: len(peers) < required
+      actions:
+      - WaitForRetryDelay
+      next_state: initial_sync.awaiting_peers
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: waitForMinimumPeers
+        lines:
+        - 341
+        - 346
+      method_calls:
+      - s.cfg.P2P.Peers().BestNonFinalized
+      - time.Sleep
+      normalized_methods:
+      - DiscoverOrTrackPeers
+      scenario_ids: []
+      transition_type: normal
+    - guard: len(peers) >= required
+      actions: []
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: waitForMinimumPeers
+        lines:
+        - 338
+        - 340
+      method_calls:
+      - s.cfg.P2P.Peers().BestNonFinalized
+      normalized_methods:
+      - WaitForSuitablePeers
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.selecting_sync_target
+    label: Selecting Sync Target
+    category: targeting
+    transitions:
+    - guard: targetEpoch <= headEpoch
+      actions:
+      - UpdateSyncState
+      next_state: initial_sync.sync_completed
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher_utils.go
+        function: nonSkippedSlotAfter
+        lines:
+        - 48
+        - 50
+      method_calls:
+      - f.calculateHeadAndTargetEpochs
+      normalized_methods:
+      - CheckSyncCompletion
+      scenario_ids: []
+      transition_type: boundary
+    - guard: f.mode == modeStopOnFinalizedEpoch
+      actions:
+      - DetermineRangeSyncTarget
+      next_state: initial_sync.fetching_batches
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher_utils.go
+        function: calculateHeadAndTargetEpochs
+        lines:
+        - 348
+        - 353
+      method_calls:
+      - f.p2p.Peers().BestFinalized
+      normalized_methods:
+      - SelectSyncTarget
+      scenario_ids: []
+      transition_type: normal
+    - guard: default
+      actions:
+      - DetermineRangeSyncTarget
+      next_state: initial_sync.fetching_batches
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher_utils.go
+        function: calculateHeadAndTargetEpochs
+        lines:
+        - 359
+        - 361
+      method_calls:
+      - f.p2p.Peers().BestNonFinalized
+      normalized_methods:
+      - SelectSyncTarget
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.fetching_batches
+    label: Fetching Batches
+    category: download
+    transitions:
+    - guard: slots.ToEpoch(...) >= params.BeaconConfig().ElectraForkEpoch
+      actions:
+      - AdjustBlockRequestTracking
+      next_state: initial_sync.fetching_batches
+      evidence:
+        file: beacon-chain/sync/rpc_blob_sidecars_by_range.go
+        function: blobSidecarsByRangeRPCHandler
+        lines:
+        - 65
+        - 67
+      method_calls:
+      - params.BeaconConfig().MaxRequestBlobSidecarsElectra
+      normalized_methods:
+      - CheckP2PProtocolBoundary
+      scenario_ids: []
+      transition_type: boundary
+    - guard: err != nil from SendBeaconBlocksByRangeRequest
+      actions:
+      - RetryPartialBatch
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon-chain/sync/backfill/worker.go
+        function: handleBlocks
+        lines:
+        - 123
+        - 126
+      method_calls:
+      - sync.SendBeaconBlocksByRangeRequest
+      - b.withRetryableError
+      normalized_methods:
+      - SendP2PRequest
+      - RetryRangeRequest
+      scenario_ids: []
+      transition_type: error
+    - guard: block.Version() >= version.Deneb
+      actions:
+      - RequestBlobSidecars
+      next_state: initial_sync.processing_batches
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+        function: requestBlobs
+        lines:
+        - 758
+        - 771
+      method_calls:
+      - requestBlobs
+      normalized_methods:
+      - FetchBlobSidecarsByRange
+      scenario_ids:
+      - deneb-origin-sidecars
+      transition_type: normal
+    - guard: default
+      actions:
+      - RequestBlocksByRange
+      next_state: initial_sync.processing_batches
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+        function: fetchBlocksFromPeer
+        lines:
+        - 451
+        - 464
+      method_calls:
+      - fetchBlocksFromPeer
+      normalized_methods:
+      - FetchBlocksByRange
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.processing_batches
+    label: Processing Batches
+    category: apply
+    transitions:
+    - guard: len(ib.blocks) == 0
+      actions:
+      - ReportInconsistentBatch
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon-chain/sync/backfill/service.go
+        function: importBatches
+        lines:
+        - 171
+        - 175
+      method_calls:
+      - ib.withError
+      normalized_methods:
+      - RetryRangeRequest
+      scenario_ids: []
+      transition_type: error
+    - guard: verification.IsBlobValidationFailure(err)
+      actions:
+      - PenalizePeer
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon-chain/sync/initial-sync/round_robin.go
+        function: updatePeerScorerStats
+        lines:
+        - 466
+        - 468
+      method_calls:
+      - verification.IsBlobValidationFailure
+      - s.downscorePeer
+      normalized_methods:
+      - ValidateBlobSidecars
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+    - guard: isPunishableError(err) && !IsBlobValidationFailure
+      actions:
+      - PenalizePeer
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon-chain/sync/initial-sync/round_robin.go
+        function: updatePeerScorerStats
+        lines:
+        - 465
+        - 470
+      method_calls:
+      - isPunishableError
+      - s.downscorePeer
+      normalized_methods:
+      - ValidateBlockBatch
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+    - guard: blob.BlockRoot() != block.Root()
+      actions:
+      - FailSyncChain
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon-chain/sync/verify/blob.go
+        function: BlobAlignsWithBlock
+        lines:
+        - 31
+        - 33
+      method_calls:
+      - BlobAlignsWithBlock
+      normalized_methods:
+      - ValidateBlobSidecars
+      scenario_ids: []
+      transition_type: error
+    - guard: ib.state == batchImportable
+      actions:
+      - ImportBlockBatch
+      next_state: initial_sync.updating_peer_score
+      evidence:
+        file: beacon-chain/sync/backfill/service.go
+        function: importBatches
+        lines:
+        - 177
+        - 178
+      method_calls:
+      - s.batchImporter
+      normalized_methods:
+      - ApplyBlockBatch
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.updating_peer_score
+    label: Updating Peer Score
+    category: p2p
+    transitions:
+    - guard: default
+      actions:
+      - MarkPeerAsGood
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon-chain/sync/initial-sync/round_robin.go
+        function: updatePeerScorerStats
+        lines:
+        - 474
+        - 474
+      method_calls:
+      - s.cfg.P2P.Peers().Scorers().BlockProviderScorer().IncrementProcessedBlocks
+      normalized_methods:
+      - AdvanceSyncProgress
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.sync_completed
+    label: Sync Completed
+    category: completion
+    transitions: []
+  - id: initial_sync.sync_failed
+    label: Sync Failed
+    category: completion
+    transitions: []
+generated_at: '2026-06-25T18:03:11.476002+00:00'
+_iteration: 5
+_workflow: initial_sync

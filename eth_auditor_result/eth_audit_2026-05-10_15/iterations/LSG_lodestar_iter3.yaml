@@ -1,0 +1,1099 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks and blob sidecars from peers via Range RPC. The
+    node selects peers, pipelines requests, validates batches, applies state transitions,
+    and loops until the local head catches up to the network target.
+  mode: state_machine
+  initial_state: sync.idle
+  states:
+  - id: sync.idle
+    label: Idle / Startup
+    category: network
+    transitions:
+    - guard: HasSufficientPeers
+      actions:
+      - ProcessPeerStatus
+      next_state: sync.evaluating_peers
+      evidence:
+        file: packages/beacon-node/src/network/network.ts
+        function: getConnectedPeerSyncMeta
+        lines:
+        - 289
+        - 295
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'getConnectedPeerSyncMeta(peerId: PeerIdStr): PeerSyncMeta'
+  - id: sync.evaluating_peers
+    label: Evaluating Peer Chains
+    category: network
+    transitions:
+    - guard: IsSyncTargetValid
+      actions:
+      - UpdateSyncTarget
+      - RequestBlocksByRange
+      - RequestBlobSidecarsByRange
+      next_state: sync.downloading_batches
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getRangeSyncTarget
+        lines:
+        - 104
+        - 163
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: function getRangeSyncTarget(
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      - SelectAlternatePeer
+      next_state: sync.idle
+      evidence:
+        file: packages/beacon-node/src/sync/range/utils/updateChains.ts
+        function: prioritizeSyncChains
+        lines:
+        - 60
+        - 66
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'function prioritizeSyncChains(syncChains: SyncChain[]): SyncChain[]
+          {'
+  - id: sync.downloading_batches
+    label: Downloading Block Batches
+    category: network
+    transitions:
+    - guard: SyncBatchIsSequential
+      actions:
+      - ApplyBlockStateTransition
+      next_state: sync.processing_batches
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'getDebugState(): SyncChainDebugState'
+    - guard: SyncBatchValidationFailed
+      actions:
+      - DecreasePeerScore
+      - DisconnectPeer
+      - BanPeer
+      next_state: sync.evaluating_peers
+      evidence:
+        file: packages/beacon-node/src/network/peers/score/score.ts
+        function: updateState
+        lines:
+        - 134
+        - 143
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (prevState !== ScoreState.Banned && newState === ScoreState.Banned)
+  - id: sync.processing_batches
+    label: Processing Batches
+    category: state
+    transitions:
+    - guard: SyncTargetReached
+      actions:
+      - UpdateNodeSyncState
+      next_state: sync.completed
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'targetSlot: this.target.slot'
+    - guard: IsSyncTargetValid
+      actions:
+      - RequestNextBlockBatch
+      next_state: sync.downloading_batches
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getRangeSyncTarget
+        lines:
+        - 104
+        - 163
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'syncType: RangeSyncType; startEpoch: Slot; target: ChainTarget'
+    - guard: OptimisticImportAllowed
+      actions:
+      - MarkBlockAsOptimistic
+      next_state: sync.processing_batches
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: getDebugState
+        lines:
+        - 275
+        - 285
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'status: this.status'
+    - guard: FinalizedCheckpointChanged
+      actions:
+      - ResetSyncChain
+      - UpdateSyncTarget
+      next_state: sync.evaluating_peers
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getRangeSyncTarget
+        lines:
+        - 104
+        - 163
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: remote.finalizedEpoch > local.finalizedEpoch
+    - guard: SyncBatchValidationFailed
+      actions:
+      - DecreasePeerScore
+      - ResetSyncChain
+      next_state: sync.evaluating_peers
+      evidence:
+        file: packages/beacon-node/src/network/peers/score/score.ts
+        function: add
+        lines:
+        - 47
+        - 54
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: let newScore = this.lodestarScore + scoreDelta;
+  - id: sync.completed
+    label: Sync Completed
+    category: mode
+    transitions: []
+- id: regular_sync
+  name: Regular Sync
+  description: Maintains chain head via GossipSub, focusing heavily on continuous
+    sync committee message processing, aggregation, and light client service.
+  mode: online
+  initial_state: regular_sync.manage_subscriptions
+  states:
+  - id: regular_sync.manage_subscriptions
+    label: Manage Subscriptions
+    category: network
+    transitions:
+    - guard: IsSubnetRelevant
+      actions:
+      - SubscribeToSubnet
+      next_state: regular_sync.validate_message
+      evidence:
+        file: packages/beacon-node/src/network/subnets/syncnetsService.ts
+        function: addCommitteeSubscriptions
+        lines:
+        - 58
+        - 71
+        is_production: true
+        line_verified: true
+        test_reason: Not a test file, part of network subnets module handling gossipnet
+          subscriptions.
+        excerpt: "addCommitteeSubscriptions(subscriptions: CommitteeSubscription[]):\
+          \ void {\n    if (subscriptions.length > 0) {\n      this.subscribeToSubnets(subscriptions.map((sub)\
+          \ => sub.subnet));\n    }"
+  - id: regular_sync.validate_message
+    label: Validate Message
+    category: validation
+    transitions:
+    - guard: SyncCommitteeSignatureIsValid
+      actions:
+      - RecordNodeMetrics
+      next_state: regular_sync.process_sync_committee
+      evidence:
+        file: packages/beacon-node/src/chain/validation/syncCommittee.ts
+        function: validateSyncCommitteeSigOnly
+        lines:
+        - 86
+        - 98
+        is_production: true
+        line_verified: true
+        test_reason: Validation logic to process sync committee signature before acceptance.
+        excerpt: "async function validateSyncCommitteeSigOnly(\n  chain: IBeaconChain,\n\
+          \  headState: CachedBeaconStateAllForks,\n  syncCommittee: altair.SyncCommitteeMessage,\n\
+          \  prioritizeBls = false\n): Promise<void> {\n  const signatureSet = getSyncCommitteeSignatureSet(chain.config,\
+          \ chain.index2pubkey, headState, syncCommittee);\n  if (!(await chain.bls.verifySignatureSets([signatureSet],\
+          \ {batchable: true, priority: prioritizeBls}))) {\n    throw new SyncCommitteeError(GossipAction.REJECT"
+  - id: regular_sync.process_sync_committee
+    label: Process Sync Committee
+    category: state
+    transitions:
+    - guard: SignatureIsValid
+      actions:
+      - ApplyBlockStateTransition
+      next_state: regular_sync.aggregate_contributions
+      evidence:
+        file: packages/state-transition/src/block/processSyncCommittee.ts
+        function: processSyncAggregate
+        lines:
+        - 18
+        - 72
+        is_production: true
+        line_verified: true
+        test_reason: Core state transition code enforcing aggregate signatures before
+          state manipulation.
+        excerpt: "function processSyncAggregate(\n  state: CachedBeaconStateAllForks,\n\
+          \  block: altair.BeaconBlock,\n  verifySignatures = true\n): void {\n  const\
+          \ committeeIndices = state.epochCtx.currentSyncCommitteeIndexed.validatorIndices;\n\
+          \  if (verifySignatures) {"
+  - id: regular_sync.aggregate_contributions
+    label: Aggregate Contributions
+    category: validator
+    transitions:
+    - guard: HasSufficientPeers
+      actions:
+      - ProduceSyncCommitteeContribution
+      next_state: regular_sync.light_client_serve
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/syncContributionAndProofPool.ts
+        function: aggregate
+        lines:
+        - 216
+        - 241
+        is_production: true
+        line_verified: true
+        test_reason: Sync contribution pooling mechanism for processing validated
+          aggregates.
+        excerpt: "function aggregate(\n  bestContributionBySubnet: Map<number, SyncContributionFast>,\n\
+          \  metrics: Metrics | null = null\n): altair.SyncAggregate {\n  const syncCommitteeBits\
+          \ = BitArray.fromBitLen(SYNC_COMMITTEE_SIZE);\n  const signatures: Signature[]\
+          \ = [];"
+  - id: regular_sync.light_client_serve
+    label: Light Client Serve
+    category: network
+    transitions:
+    - guard: IsLightClientUpdateValid
+      actions:
+      - ProcessLightClientUpdate
+      next_state: regular_sync.handle_missing_blocks
+      evidence:
+        file: packages/beacon-node/src/chain/lightClient/index.ts
+        function: getBootstrap
+        lines:
+        - 303
+        - 339
+        is_production: true
+        line_verified: true
+        test_reason: Serving light client endpoints for validated components.
+        excerpt: "async getBootstrap(blockRoot: Uint8Array): Promise<LightClientBootstrap>\
+          \ {\n    const syncCommitteeWitness = await this.db.syncCommitteeWitness.get(blockRoot);"
+  - id: regular_sync.handle_missing_blocks
+    label: Handle Missing Blocks
+    category: network
+    transitions:
+    - guard: ParentBlockIsUnknown
+      actions:
+      - SelectAlternatePeer
+      next_state: regular_sync.manage_subscriptions
+      evidence:
+        file: packages/beacon-node/src/sync/unknownBlock.ts
+        function: bestPeerForPendingColumns
+        lines:
+        - 739
+        - 754
+        is_production: true
+        line_verified: true
+        test_reason: Sync logic checking peers to fetch unknown blocks/columns to
+          catch up to canonical chain head.
+        excerpt: "bestPeerForPendingColumns(pendingColumns: Set<number> | null, excludedPeers:\
+          \ Set<PeerIdStr>): PeerSyncMeta | null {\n    const eligiblePeers = this.filterPeers(pendingColumns,\
+          \ excludedPeers);\n    if (eligiblePeers.length === 0) {\n      return null;\n\
+          \    }\n    const sortedEligiblePeers = sortBy(\n      shuffle(eligiblePeers),\n\
+          \      (peerId) => this.activeRequests.get(peerId) ?? 0\n    );\n    const\
+          \ bestPeerId = sortedEligiblePeers[0];\n    this.onRequest(bestPeerId);\n\
+          \    return this.peersMeta.get(bestPeerId) ?? null;\n  }"
+- id: checkpoint_sync
+  name: checkpoint_sync
+  description: Fast bootstrap from a trusted finalized checkpoint, syncing forward
+    to head and backfilling history.
+  mode: state_machine
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Initialize Checkpoint Target
+    category: network
+    transitions:
+    - guard: IsSyncTargetValid
+      actions:
+      - DownloadCheckpointState
+      next_state: checkpoint_sync.validate_checkpoint
+      evidence:
+        file: packages/cli/src/cmds/beacon/initBeaconState.ts
+        function: initAndVerifyWeakSubjectivityState
+        lines:
+        - 34
+        - 86
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: initAndVerifyWeakSubjectivityState
+    - guard: MaxCheckpointRetriesReached
+      actions:
+      - HaltNodeOnCriticalError
+      next_state: checkpoint_sync.fatal_error
+      evidence: null
+  - id: checkpoint_sync.validate_checkpoint
+    label: Validate the fetched checkpoint state and block
+    category: validation
+    transitions:
+    - guard: CheckpointWithinWeakSubjectivityPeriod
+      actions:
+      - InitializeAnchorState
+      - InitiateHistoricalSync
+      next_state: checkpoint_sync.backfill_syncing
+      evidence:
+        file: packages/beacon-node/src/chain/initState.ts
+        function: checkAndPersistAnchorState
+        lines:
+        - 77
+        - 118
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'checkAndPersistAnchorState( config: ChainForkConfig, db: IBeaconDb,
+          logger: Logger, anchorState: BeaconStateAllForks, anchorStateBytes: Uint8Array,
+          { isWithinWeakSubjectivityPeriod, isCheckpointState, }: {isWithinWeakSubjectivityPeriod:
+          boolean; isCheckpointState: boolean} )'
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - HaltNodeOnCriticalError
+      next_state: checkpoint_sync.fatal_error
+      evidence:
+        file: packages/cli/src/cmds/beacon/initBeaconState.ts
+        function: initAndVerifyWeakSubjectivityState
+        lines:
+        - 34
+        - 86
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: throw new Error("Db state and checkpoint state are not compatible,
+          either clear the db or verify your checkpoint so
+  - id: checkpoint_sync.backfill_syncing
+    label: Backfilling Historical Blocks
+    category: state
+    transitions:
+    - guard: HistoricalBlockSyncCompleted
+      actions: []
+      next_state: checkpoint_sync.validate_ws_checkpoint
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (this.wsCheckpointHeader.slot >= this.syncAnchor.lastBackSyncedBlock.slot)
+          {
+  - id: checkpoint_sync.validate_ws_checkpoint
+    label: Validate Backfilled Checkpoint
+    category: validation
+    transitions:
+    - guard: StateRootMatchesCheckpoint
+      actions:
+      - UpdateNodeSyncState
+      next_state: checkpoint_sync.completed
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: const wsDbCheckpointBlock = await this.db.blockArchive.getByRoot(this.wsCheckpointHeader.root);
+          if (!wsDbC
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - HaltNodeOnCriticalError
+      next_state: checkpoint_sync.fatal_error
+      evidence:
+        file: packages/beacon-node/src/sync/backfill/backfill.ts
+        function: checkIfCheckpointSyncedAndValidate
+        lines:
+        - 503
+        - 544
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (this.syncAnchor.lastBackSyncedBlock == null) { throw Error("Invalid
+          lastBackSyncedBlock for checkpoint validation"); }
+  - id: checkpoint_sync.completed
+    label: Checkpoint Sync Completed successfully
+    category: state
+    transitions: []
+  - id: checkpoint_sync.fatal_error
+    label: Terminal Node Error
+    category: state
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generate
+  description: 'Validator attestation duty workflow: fetches duties, waits for slot
+    time, fetches attestation data, checks slashing protection, signs, and broadcasts.'
+  mode: standard
+  initial_state: attestation_generate.init
+  states:
+  - id: attestation_generate.init
+    label: Initialize Duty
+    category: validator
+    transitions:
+    - guard: LocalNodeIsSyncing
+      actions:
+      - UpdateNodeSyncState
+      next_state: attestation_generate.completed
+      evidence:
+        file: packages/validator/src/util/logger.ts
+        function: error
+        lines:
+        - 17
+        - 31
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (e instanceof ApiError && e.status === 503) { this.isSyncing(e);
+          }
+    - guard: BeaconNodeIsReachable
+      actions:
+      - FetchAttesterDuties
+      next_state: attestation_generate.wait_for_slot
+      evidence: null
+  - id: attestation_generate.wait_for_slot
+    label: Wait For Slot
+    category: time
+    transitions:
+    - guard: IsTimeForAttestation
+      actions:
+      - RequestAttestationData
+      next_state: attestation_generate.validate_duty
+      evidence: null
+  - id: attestation_generate.validate_duty
+    label: Validate Duty
+    category: validator
+    transitions:
+    - guard: IsElectraActive
+      actions: []
+      next_state: attestation_generate.check_slashing
+      evidence:
+        file: packages/validator/src/services/validatorStore.ts
+        function: validateAttestationDuty
+        lines:
+        - 795
+        - 809
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: const isPostElectra = this.config.getForkSeq(data.slot) >= ForkSeq.electra;
+    - guard: ValidatorHasActiveDuties
+      actions: []
+      next_state: attestation_generate.check_slashing
+      evidence:
+        file: packages/validator/src/services/validatorStore.ts
+        function: validateAttestationDuty
+        lines:
+        - 795
+        - 809
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (!isPostElectra && duty.committeeIndex !== data.index) {
+  - id: attestation_generate.check_slashing
+    label: Check Slashing Protection
+    category: validator
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions:
+      - SignAttestation
+      next_state: attestation_generate.broadcast
+      evidence: null
+  - id: attestation_generate.broadcast
+    label: Broadcast Attestation
+    category: network
+    transitions:
+    - guard: ValidatorIsActive
+      actions:
+      - SubscribeToSubnet
+      - BroadcastAttestation
+      next_state: attestation_generate.pool
+      evidence: null
+  - id: attestation_generate.pool
+    label: Pool Attestation
+    category: validator
+    transitions:
+    - guard: AttestationIsTooOld
+      actions: []
+      next_state: attestation_generate.completed
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 109
+        - 161
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (slot < lowestPermissibleSlot) { return InsertOutcome.Old; }
+    - guard: AttestationIsDuplicate
+      actions: []
+      next_state: attestation_generate.completed
+      evidence:
+        file: packages/beacon-node/src/chain/seenCache/seenAttestationData.ts
+        function: add
+        lines:
+        - 80
+        - 105
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (cacheEntryByAttData.has(attDataBase64)) { return InsertOutcome.AlreadyKnown;
+          }
+    - guard: ValidatorIsActive
+      actions:
+      - PoolUnaggregatedAttestation
+      next_state: attestation_generate.completed
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 109
+        - 161
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: 'add( committeeIndex: CommitteeIndex, attestation: SingleAttestation,'
+  - id: attestation_generate.completed
+    label: Duty Completed
+    category: validator
+    transitions: []
+- id: block_generate
+  name: Validator Block Proposal Workflow
+  description: Manages the execution payload request, MEV-boost bidding, KZG commitment
+    generation, signing, and broadcasting for local block generation.
+  mode: state_machine
+  initial_state: block_generate.init
+  states:
+  - id: block_generate.init
+    label: Initialize Block Production
+    category: initialization
+    transitions:
+    - guard: IsProposerForSlot
+      actions:
+      - ScheduleBlockProduction
+      - UpdateHead
+      next_state: block_generate.prepare_body
+      evidence:
+        file: packages/fork-choice/src/forkChoice/forkChoice.ts
+        function: updateAndGetHead
+        lines:
+        - 207
+        - 231
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: updateAndGetHead
+  - id: block_generate.prepare_body
+    label: Produce Common Block Body
+    category: processing
+    transitions:
+    - guard: BuilderNetworkIsConfigured
+      actions:
+      - InitiatePayloadBuild
+      next_state: block_generate.fetch_payload
+      evidence:
+        file: packages/beacon-node/src/chain/produceBlock/produceBlockBody.ts
+        function: produceCommonBlockBody
+        lines:
+        - 636
+        - 701
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: produceCommonBlockBody
+  - id: block_generate.fetch_payload
+    label: Fetch Execution Payload
+    category: processing
+    transitions:
+    - guard: BuilderBidIsReceivedAndValid
+      actions:
+      - RequestBuilderBid
+      next_state: block_generate.evaluate_bid
+      evidence:
+        file: packages/beacon-node/src/api/impl/validator/index.ts
+        function: produceBuilderBlindedBlock
+        lines:
+        - 409
+        - 475
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: produceBuilderBlindedBlock
+    - guard: CircuitBreakerTripped
+      actions:
+      - FallbackToLocalPayload
+      next_state: block_generate.fetch_local_payload
+      evidence:
+        file: packages/beacon-node/src/api/impl/validator/index.ts
+        function: produceEngineBlockContents
+        lines:
+        - 477
+        - 558
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: produceEngineBlockContents
+  - id: block_generate.evaluate_bid
+    label: Evaluate Builder Bid
+    category: processing
+    transitions:
+    - guard: BuilderBidMeetsProfitThreshold
+      actions:
+      - SubmitBlindedBlock
+      next_state: block_generate.assemble_block
+      evidence: null
+    - guard: BuilderApiTimeout
+      actions:
+      - FallbackToLocalPayload
+      next_state: block_generate.fetch_local_payload
+      evidence: null
+  - id: block_generate.fetch_local_payload
+    label: Fetch Local Payload
+    category: processing
+    transitions:
+    - guard: IsLocalPayloadProfitable
+      actions:
+      - RetrieveExecutionPayload
+      next_state: block_generate.assemble_block
+      evidence: null
+  - id: block_generate.assemble_block
+    label: Assemble Block & Blobs
+    category: processing
+    transitions:
+    - guard: AreBlobsRequired
+      actions:
+      - GenerateKzgCommitments
+      - AttachBlobSidecars
+      next_state: block_generate.verify_header
+      evidence: null
+    - guard: BlockIsNotSlashable
+      actions:
+      - SignBeaconBlock
+      next_state: block_generate.broadcast
+      evidence:
+        file: packages/state-transition/src/block/processBlockHeader.ts
+        function: processBlockHeader
+        lines:
+        - 13
+        - 54
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: processBlockHeader
+  - id: block_generate.verify_header
+    label: Verify Block Header
+    category: validation
+    transitions:
+    - guard: BlockIsNotSlashable
+      actions:
+      - SignBeaconBlock
+      next_state: block_generate.broadcast
+      evidence:
+        file: packages/state-transition/src/block/processBlockHeader.ts
+        function: processBlockHeader
+        lines:
+        - 13
+        - 54
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: processBlockHeader
+  - id: block_generate.broadcast
+    label: Broadcast Block
+    category: network
+    transitions:
+    - guard: HasSufficientPeers
+      actions:
+      - PublishBlobSidecars
+      next_state: block_generate.done
+      evidence: null
+  - id: block_generate.done
+    label: Block Generation Complete
+    category: terminal
+    transitions: []
+- id: aggregate
+  name: aggregate
+  description: Validator attestation aggregation workflow
+  mode: validator
+  initial_state: aggregate.check_selection
+  states:
+  - id: aggregate.check_selection
+    label: Check Aggregator Selection
+    category: validator
+    transitions:
+    - guard: SelectedAsAggregator
+      actions:
+      - ComputeAggregatorSelectionProof
+      next_state: aggregate.pool_attestation
+      evidence:
+        file: packages/beacon-node/src/network/network.ts
+        function: shouldAggregate
+        lines:
+        - 331
+        - 333
+        is_production: true
+        line_verified: true
+        test_reason: Verifies aggregator selection before proceeding.
+        excerpt: return this.aggregatorTracker.shouldAggregate(subnet, slot);
+  - id: aggregate.pool_attestation
+    label: Pool Attestation
+    category: validation
+    transitions:
+    - guard: AttestationIsTooOld
+      actions: []
+      next_state: aggregate.drop_attestation
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 116
+        - 118
+        is_production: true
+        line_verified: true
+        test_reason: Checks if the attestation slot is before the lowest permissible
+          slot.
+        excerpt: "if (slot < lowestPermissibleSlot) {\n      return InsertOutcome.Old;\n\
+          \    }"
+    - guard: AttestationDataTimedOut
+      actions: []
+      next_state: aggregate.drop_attestation
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: add
+        lines:
+        - 121
+        - 123
+        is_production: true
+        line_verified: true
+        test_reason: Rejects gossip attestations that arrive too late.
+        excerpt: "if (!priority && this.clock.msFromSlot(slot) > this.config.getAggregateDueMs(fork))\
+          \ {\n      return InsertOutcome.Late;\n    }"
+    - guard: AttestationDataIsEquivalentForAggregation
+      actions:
+      - PoolUnaggregatedAttestation
+      next_state: aggregate.merge_attestation
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: aggregateAttestationInto
+        lines:
+        - 228
+        - 251
+        is_production: true
+        line_verified: true
+        test_reason: Aggregates the incoming attestation into the pooled aggregate.
+        excerpt: "aggregate.aggregationBits.set(bitIndex, true);\n  aggregate.signature\
+          \ = aggregateSignatures([aggregate.signature, signatureFromBytesNoCheck(attestation.signature)]);"
+  - id: aggregate.merge_attestation
+    label: Merge Attestation
+    category: validator
+    transitions:
+    - guard: AttestationIsDuplicate
+      actions: []
+      next_state: aggregate.drop_attestation
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: aggregateAttestationInto
+        lines:
+        - 245
+        - 247
+        is_production: true
+        line_verified: true
+        test_reason: Checks if the validator's bit is already set in the aggregate.
+        excerpt: "if (aggregate.aggregationBits.get(bitIndex) === true) {\n    return\
+          \ InsertOutcome.AlreadyKnown;\n  }"
+    - guard: AttestationDataIsEquivalentForAggregation
+      actions: []
+      next_state: aggregate.retrieve_aggregate
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: getAggregate
+        lines:
+        - 166
+        - 184
+        is_production: true
+        line_verified: true
+        test_reason: Proceeds to retrieve the aggregate when ready to publish.
+        excerpt: 'getAggregate(slot: Slot, dataRootHex: RootHex, committeeIndex: CommitteeIndex):
+          Attestation | null {'
+    - guard: SignatureIsValid
+      actions:
+      - PoolUnaggregatedAttestation
+      next_state: aggregate.vuln_corrupt_aggregate_signature
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: aggregateAttestationInto
+        lines:
+        - 250
+        - 251
+        is_production: true
+        line_verified: true
+        test_reason: signatureFromBytesNoCheck is used, which skips the G2 subgroup
+          check. An attacker can inject a point not on the curve subgroup to corrupt
+          the entire aggregate.
+        excerpt: aggregate.signature = aggregateSignatures([aggregate.signature, signatureFromBytesNoCheck(attestation.signature)]);
+  - id: aggregate.vuln_corrupt_aggregate_signature
+    label: '[VULN] Missing Subgroup Check on Merged Signature'
+    category: validation
+    transitions: []
+  - id: aggregate.retrieve_aggregate
+    label: Retrieve Aggregate
+    category: validator
+    transitions:
+    - guard: NoAttestationsCollected
+      actions:
+      - SkipEmptyAggregate
+      next_state: aggregate.done
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: getAggregate
+        lines:
+        - 171
+        - 174
+        is_production: true
+        line_verified: true
+        test_reason: Checks if any aggregate was actually pooled.
+        excerpt: "if (!aggregate) {\n      this.metrics?.opPool.attestationPool.getAggregateCacheMisses.inc();\n\
+          \      return null;\n    }"
+    - guard: AttestationDataIsEquivalentForAggregation
+      actions: []
+      next_state: aggregate.publish_aggregate
+      evidence:
+        file: packages/beacon-node/src/chain/opPools/attestationPool.ts
+        function: getAggregate
+        lines:
+        - 183
+        - 184
+        is_production: true
+        line_verified: true
+        test_reason: Returns the combined aggregate if found.
+        excerpt: return fastToAttestation(aggregate);
+  - id: aggregate.publish_aggregate
+    label: Publish Aggregate
+    category: network
+    transitions:
+    - guard: SelectedAsAggregator
+      actions:
+      - PublishAggregateAndProof
+      next_state: aggregate.done
+      evidence:
+        file: packages/beacon-node/src/network/network.ts
+        function: publishBeaconAggregateAndProof
+        lines:
+        - 376
+        - 385
+        is_production: true
+        line_verified: true
+        test_reason: Publishes the final signed aggregate and proof to gossip.
+        excerpt: "return this.publishGossip<GossipType.beacon_aggregate_and_proof>(\n\
+          \      {type: GossipType.beacon_aggregate_and_proof, boundary},\n      aggregateAndProof,\n\
+          \      {ignoreDuplicatePublishError: true}\n    );"
+  - id: aggregate.drop_attestation
+    label: Drop Attestation
+    category: validation
+    transitions: []
+  - id: aggregate.done
+    label: Done
+    category: validator
+    transitions: []
+- id: execute_layer_relation
+  name: Execute Layer Relation
+  description: Manages Engine API communication between Consensus Layer and Execution
+    Layer for block validation, payload status propagation, and optimistic sync transitions.
+  mode: continuous
+  initial_state: execute_layer_relation.idle
+  states:
+  - id: execute_layer_relation.idle
+    label: Idle / Wait for Block
+    category: waiting
+    transitions:
+    - guard: IsDenebActive
+      actions:
+      - SendNewPayloadV3WithBlobs
+      next_state: execute_layer_relation.awaiting_status
+      evidence:
+        file: packages/beacon-node/src/execution/engine/http.ts
+        function: notifyNewPayload
+        lines:
+        - 209
+        - 312
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: if (ForkSeq[fork] >= ForkSeq.deneb) { ... 'engine_newPayloadV3'
+  - id: execute_layer_relation.awaiting_status
+    label: Awaiting Payload Status
+    category: processing
+    transitions:
+    - guard: PayloadStatusIsValid
+      actions:
+      - UpdatePayloadStatus
+      - ClearOptimisticStatus
+      next_state: execute_layer_relation.valid
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'case ExecutionPayloadStatus.VALID: ... return ExecutionEngineState.SYNCED;'
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - UpdatePayloadStatus
+      - InvalidateBlockAndDescendants
+      - RollbackToLastValidAncestor
+      next_state: execute_layer_relation.invalid
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'case ExecutionPayloadStatus.INVALID:'
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - UpdatePayloadStatus
+      - MarkBlockAsOptimistic
+      - UpdateOptimisticSyncState
+      next_state: execute_layer_relation.optimistic
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'case ExecutionPayloadStatus.SYNCING:'
+    - guard: PayloadStatusIsAccepted
+      actions:
+      - UpdatePayloadStatus
+      - MarkBlockAsOptimistic
+      next_state: execute_layer_relation.optimistic
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'case ExecutionPayloadStatus.ACCEPTED:'
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - UpdatePayloadStatus
+      next_state: execute_layer_relation.offline
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'case ExecutionPayloadStatus.UNAVAILABLE: return ExecutionEngineState.OFFLINE;'
+  - id: execute_layer_relation.valid
+    label: Valid Payload
+    category: success
+    transitions:
+    - guard: LocalNodeIsSyncing
+      actions:
+      - UpdateNodeSyncState
+      - SendForkchoiceUpdated
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: packages/beacon-node/src/sync/sync.ts
+        function: isSyncing
+        lines:
+        - 131
+        - 134
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: return state === SyncState.SyncingFinalized || state === SyncState.SyncingHead;
+  - id: execute_layer_relation.optimistic
+    label: Optimistic Import
+    category: processing
+    transitions:
+    - guard: OptimisticImportAllowed
+      actions:
+      - SendForkchoiceUpdated
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: packages/beacon-node/src/api/impl/beacon/blocks/index.ts
+        function: getBlockV2
+        lines:
+        - 518
+        - 528
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: executionOptimistic
+  - id: execute_layer_relation.invalid
+    label: Invalid Payload
+    category: error
+    transitions:
+    - guard: LocalNodeIsSyncing
+      actions:
+      - SendForkchoiceUpdated
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: packages/beacon-node/src/sync/sync.ts
+        function: isSyncing
+        lines:
+        - 131
+        - 134
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: 'isSyncing(): boolean'
+  - id: execute_layer_relation.offline
+    label: Execution Engine Offline
+    category: error
+    transitions:
+    - guard: OptimisticImportAllowed
+      actions:
+      - MarkBlockAsOptimistic
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: packages/beacon-node/src/execution/engine/utils.ts
+        function: getExecutionEngineStateForPayloadStatus
+        lines:
+        - 163
+        - 184
+        is_production: true
+        line_verified: false
+        test_reason: Not from test code.
+        excerpt: ExecutionEngineState.OFFLINE
+generated_at: '2026-05-10T15:34:35.565173+00:00'
+_iteration: 3
+_workflow: execute_layer_relation

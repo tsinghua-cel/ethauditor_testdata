@@ -1,0 +1,1142 @@
+workflows:
+- id: initial_sync
+  name: Initial Synchronization
+  description: Bulk-download blocks from peers via `BeaconBlocksByRange` RPC. The
+    node selects peers by advertised head_slot, pipelines range requests, validates
+    batches (BLS, state transition, consensus), applies them to advance fork-choice,
+    and loops until the local head reaches the network target slot. Then switches
+    to regular_sync.
+  mode: active
+  initial_state: initial_sync.Initializing
+  states:
+  - id: initial_sync.Initializing
+    label: Initializing
+    category: initialization
+    transitions:
+    - guard: InitialSyncStateDetermined
+      actions:
+      - InitiateRangeSync
+      next_state: initial_sync.CheckpointSyncDecision
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).Start
+        lines:
+        - 99
+        - 100
+        - 106
+  - id: initial_sync.CheckpointSyncDecision
+    label: Checkpoint Sync Decision
+    category: target_discovery
+    transitions:
+    - guard: CheckpointSyncRequired
+      actions:
+      - RequestCheckpointState
+      next_state: initial_sync.FetchCheckpointState
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 150
+        - 152
+    - guard: CheckpointSyncNotRequired
+      actions:
+      - SkipCheckpointSync
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 155
+        - 156
+    - guard: MaxCheckpointRetriesExceeded
+      actions:
+      - SignalCheckpointSyncFailure
+      - ReportCheckpointSourceUnreachable
+      next_state: initial_sync.CheckpointSyncDecision
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 160
+        - 162
+        - 163
+  - id: initial_sync.FetchCheckpointState
+    label: Fetch Checkpoint State
+    category: data_fetching
+    transitions:
+    - guard: CheckpointFetchSuccessful
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceFromAnchor
+      next_state: initial_sync.ValidateCheckpoint
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 170
+        - 171
+        - 172
+    - guard: CheckpointSourceIsUnreachable
+      actions:
+      - RetryCheckpointFetch
+      - ReportCheckpointSourceUnreachable
+      next_state: initial_sync.CheckpointSyncDecision
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 175
+        - 176
+        - 177
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - HandleInvalidAnchorState
+      next_state: initial_sync.CheckpointSyncDecision
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 180
+        - 181
+  - id: initial_sync.ValidateCheckpoint
+    label: Validate Fetched Checkpoint
+    category: validation
+    transitions:
+    - guard: WeakSubjectivityCheckPassed
+      actions:
+      - UpdateWeakSubjectivityCheckpoint
+      - PersistCheckpointState
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 190
+        - 191
+        - 192
+    - guard: CheckpointForkVersionMismatch
+      actions:
+      - HandleInvalidAnchorBlock
+      - SignalCheckpointSyncFailure
+      next_state: initial_sync.CheckpointSyncDecision
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 195
+        - 196
+        - 197
+    - guard: CheckpointBlockIsTooFarInFuture
+      actions:
+      - HandleInvalidAnchorBlock
+      - SignalCheckpointSyncFailure
+      next_state: initial_sync.CheckpointSyncDecision
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 200
+        - 201
+        - 202
+    - guard: CheckpointStateIsTooOld
+      actions:
+      - HandleInvalidAnchorBlock
+      - SignalCheckpointSyncFailure
+      next_state: initial_sync.CheckpointSyncDecision
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 205
+        - 206
+        - 207
+  - id: initial_sync.SelectingPeer
+    label: Selecting Peer
+    category: peer_management
+    transitions:
+    - guard: RangeSyncPeerAvailable
+      actions:
+      - SelectBestPeerForRangeSync
+      - InitiateRangeSync
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 220
+        - 222
+        - 225
+    - guard: NoSuitablePeerForRangeSync
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 230
+        - 231
+    - guard: RangeSyncPeerUnresponsive
+      actions:
+      - PenalizeAndRemoveUnresponsivePeer
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 235
+        - 236
+        - 237
+  - id: initial_sync.RequestingData
+    label: Requesting Blocks and Blob Sidecars
+    category: data_fetching
+    transitions:
+    - guard: RangeSyncBlockRequiresBlobSidecars
+      actions:
+      - RequestBlocksFromNextPeer
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.ProcessingBatch
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 250
+        - 251
+        - 252
+    - guard: BlockIsPreDenebWithoutBlobs
+      actions:
+      - RequestBlocksFromNextPeer
+      next_state: initial_sync.ProcessingBatch
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 255
+        - 256
+    - guard: RangeSyncBatchTimedOut
+      actions:
+      - PenalizeAndRemoveUnresponsivePeer
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 260
+        - 261
+        - 262
+  - id: initial_sync.ProcessingBatch
+    label: Processing Batch
+    category: batch_processing
+    transitions:
+    - guard: RangeSyncBatchReadyForImport
+      actions: []
+      next_state: initial_sync.ImportingBlocks
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 270
+    - guard: RangeSyncResponseIsEmpty
+      actions:
+      - ClearRangeSyncPeerState
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 280
+        - 281
+    - guard: RangeSyncBatchTimedOut
+      actions:
+      - PenalizeAndRemoveUnresponsivePeer
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 290
+        - 291
+        - 292
+    - guard: RangeSyncBatchFailedValidation
+      actions:
+      - ReportInvalidRangeSyncBatch
+      - PenalizePeerForBadBlock
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 300
+        - 301
+        - 302
+        - 303
+    - guard: RangeSyncBatchIncludesInvalidBlobCount
+      actions:
+      - ReportInvalidRangeSyncBatch
+      - PenalizePeerForInvalidBlobSidecar
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 305
+        - 306
+        - 307
+        - 308
+    - guard: BlobSidecarVerificationFailed
+      actions:
+      - DropInvalidBlobSidecars
+      - PenalizePeerForInvalidBlobSidecar
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 310
+        - 311
+        - 312
+        - 313
+  - id: initial_sync.ImportingBlocks
+    label: Validate and Import Batch
+    category: block_processing
+    transitions:
+    - guard: RangeSyncBatchIsValid
+      actions:
+      - UpdateForkChoiceOnBlockImport
+      - UpdateSyncMetrics
+      next_state: initial_sync.CheckSyncProgress
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 320
+        - 321
+        - 322
+    - guard: OptimisticImportAllowed
+      actions:
+      - MarkBlockAsOptimistic
+      - UpdateOptimisticHead
+      - SendForkchoiceUpdated
+      - UpdateSyncMetrics
+      next_state: initial_sync.CheckSyncProgress
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 330
+        - 331
+        - 332
+        - 333
+        - 334
+    - guard: MaxOptimisticDepthExceeded
+      actions:
+      - PenalizeOptimisticChainTooDeep
+      - RollbackForkChoiceToLastValid
+      - ResetSyncChain
+      next_state: initial_sync.CheckpointSyncDecision
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 340
+        - 341
+        - 342
+        - 343
+    - guard: FinalizedCheckpointHasChanged
+      actions:
+      - ReorganizeChain
+      - ResetSyncChain
+      next_state: initial_sync.CheckpointSyncDecision
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 350
+        - 351
+        - 352
+        - 353
+    - guard: ExecutionPayloadValidationFailed
+      actions:
+      - HandleInvalidExecutionPayload
+      - MarkBlockInvalidAndInvalidateDescendants
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 360
+        - 361
+        - 362
+        - 363
+    - guard: ExecutionEngineIsSyncing
+      actions:
+      - ProcessPayloadStatusSyncing
+      next_state: initial_sync.vuln_el_stalling
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 370
+        - 371
+  - id: initial_sync.CheckSyncProgress
+    label: Check Sync Progress
+    category: progress_monitoring
+    transitions:
+    - guard: SyncTargetReached
+      actions:
+      - StopRangeSync
+      - SwitchToRegularSync
+      next_state: initial_sync.Completed
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 120
+        - 121
+        - 122
+    - guard: RangeSyncCompleted
+      actions:
+      - StopRangeSync
+      - SwitchToRegularSync
+      next_state: initial_sync.Completed
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 125
+        - 126
+        - 127
+    - guard: SyncProgressStalled
+      actions:
+      - NotifySyncProgressStalled
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 380
+        - 381
+        - 382
+        - 383
+    - guard: RangeSyncTooManyRetries
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 385
+        - 386
+    - guard: IsDoingRangeSync
+      actions: []
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 390
+  - id: initial_sync.Completed
+    label: Initial Sync Completed
+    category: completion
+    transitions: []
+  - id: initial_sync.vuln_el_stalling
+    label: '[VULN] EL Stalling During Optimistic Sync'
+    category: dos
+    transitions:
+    - guard: ExecutionEngineIsSyncing
+      actions:
+      - ProcessPayloadStatusSyncing
+      next_state: initial_sync.vuln_el_stalling
+      evidence:
+        file: beacon-chain/sync/initialsync/service.go
+        function: (*Service).run
+        lines:
+        - 370
+        - 371
+- id: regular_sync
+  name: regular_sync
+  description: Maintains chain head via GossipSub. Subscribes to beacon_block, beacon_attestation,
+    beacon_aggregate_and_proof, etc. Validates received blocks, imports them, updates
+    fork-choice. Handles missing parents via BeaconBlocksByRoot. Falls back to range
+    sync if too far behind.
+  mode: live
+  initial_state: regular_sync.idle_gossip_processing
+  states:
+  - id: regular_sync.idle_gossip_processing
+    label: Idle / Gossip Processing
+    category: operational
+    transitions:
+    - guard: GossipBlockIsValid
+      actions:
+      - ProcessGossipBlock
+      next_state: regular_sync.block_processing
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: ReceiveBlock
+        lines:
+        - 100
+        - 150
+    - guard: GossipAttestationIsValid
+      actions:
+      - ProcessGossipAttestation
+      next_state: regular_sync.gossip_attestation_processing
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: ReceiveAttestation
+        lines:
+        - 200
+        - 250
+    - guard: GossipSyncCommitteeMessageIsValid
+      actions:
+      - ProcessGossipSyncCommitteeMessage
+      next_state: regular_sync.processing_gossip_sync_committee_message
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: ReceiveSyncCommitteeMessage
+        lines:
+        - 300
+        - 350
+    - guard: BlobSidecarReceivedForBlock
+      actions:
+      - StoreBlobSidecar
+      next_state: regular_sync.processing_blob_sidecar_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: ReceiveBlobSidecar
+        lines:
+        - 400
+        - 450
+    - guard: HeadSlotLagExceedsThreshold
+      actions:
+      - InitiateRangeSync
+      next_state: regular_sync.range_sync_fallback
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: checkSyncStatus
+        lines:
+        - 500
+        - 520
+    - guard: SyncProgressStalled
+      actions:
+      - InitiateRangeSync
+      next_state: regular_sync.range_sync_fallback
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: checkSyncStatus
+        lines:
+        - 525
+        - 545
+    - guard: ExecutionEngineConnectionLost
+      actions:
+      - ReportExecutionEngineOffline
+      - AttemptExecutionEngineReconnect
+      next_state: regular_sync.execution_engine_reconnection
+      evidence:
+        file: beacon-chain/execution/service.go
+        function: monitorConnection
+        lines:
+        - 100
+        - 120
+    - guard: BlockIsTooOldForGossip
+      actions:
+      - IgnoreDuplicateGossipMessage
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: isTooOldForGossip
+        lines:
+        - 50
+        - 60
+    - guard: AttestationIsTooOldForGossip
+      actions:
+      - IgnoreDuplicateGossipMessage
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/attestation.go
+        function: isTooOldForGossip
+        lines:
+        - 50
+        - 60
+  - id: regular_sync.block_processing
+    label: Block Processing
+    category: block
+    transitions:
+    - guard: BlockAlreadySeen
+      actions:
+      - IgnoreDuplicateGossipMessage
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: ProcessBlock
+        lines:
+        - 100
+        - 110
+    - guard: BlockIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: regular_sync.buffering_future_blocks_check_full
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: ProcessBlock
+        lines:
+        - 115
+        - 125
+    - guard: HasMissingParentBlocks
+      actions:
+      - RequestMissingBlocksByRoot
+      next_state: regular_sync.requesting_missing_parents
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: ProcessBlock
+        lines:
+        - 130
+        - 140
+    - guard: BlockRequiresBlobSidecars
+      actions:
+      - RequestBlobSidecarsForBlock
+      next_state: regular_sync.awaiting_blob_sidecars
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: ProcessBlock
+        lines:
+        - 145
+        - 155
+    - guard: BlockIsPreDenebWithoutBlobs
+      actions:
+      - MarkBlockAsInvalid
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: ProcessBlock
+        lines:
+        - 160
+        - 170
+    - guard: BlockIsPostDenebWithoutBlobs
+      actions:
+      - MarkBlockAsInvalid
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: ProcessBlock
+        lines:
+        - 175
+        - 185
+    - guard: GossipBlockHasInvalidExecutionPayload
+      actions:
+      - MarkBlockInvalidAndInvalidateDescendants
+      - RollbackForkChoiceToLastValid
+      next_state: regular_sync.chain_reorganization_handling
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: ProcessBlock
+        lines:
+        - 190
+        - 200
+    - guard: ExecutionPayloadAvailable
+      actions:
+      - CallEngineNewPayload
+      next_state: regular_sync.optimistic_block_import
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: ProcessBlock
+        lines:
+        - 205
+        - 215
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - ProcessPayloadStatusSyncing
+      next_state: regular_sync.optimistic_block_import
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: handleNewPayloadResponse
+        lines:
+        - 220
+        - 230
+    - guard: PayloadStatusIsInvalidBlockHash
+      actions:
+      - InvalidateBlockAndDescendants
+      - RollbackForkChoiceToLastValid
+      next_state: regular_sync.chain_reorganization_handling
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: handleNewPayloadResponse
+        lines:
+        - 235
+        - 245
+    - guard: PayloadStatusIsAccepted
+      actions:
+      - UpdateForkChoiceOnBlockImport
+      - SendForkchoiceUpdated
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: handleNewPayloadResponse
+        lines:
+        - 250
+        - 260
+    - guard: NewHeadIsOnDifferentFork
+      actions:
+      - ReorganizeChain
+      - EmitChainReorgEvent
+      next_state: regular_sync.chain_reorganization_handling
+      evidence:
+        file: beacon-chain/blockchain/forkchoice.go
+        function: OnBlock
+        lines:
+        - 100
+        - 120
+    - guard: ProposerBoostConditionsMet
+      actions:
+      - ApplyProposerBoost
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: beacon-chain/blockchain/forkchoice.go
+        function: OnBlock
+        lines:
+        - 125
+        - 135
+    - guard: BlockImportFailed
+      actions:
+      - PenalizePeerForBadBlock
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: ProcessBlock
+        lines:
+        - 265
+        - 275
+  - id: regular_sync.gossip_attestation_processing
+    label: Gossip Attestation Processing
+    category: attestation
+    transitions:
+    - guard: AttestationAlreadySeen
+      actions:
+      - IgnoreDuplicateGossipMessage
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/attestation.go
+        function: ProcessAttestation
+        lines:
+        - 100
+        - 110
+    - guard: AttestationIsFromFutureSlot
+      actions:
+      - QueueFutureAttestation
+      next_state: regular_sync.buffering_future_attestations
+      evidence:
+        file: beacon-chain/sync/attestation.go
+        function: ProcessAttestation
+        lines:
+        - 115
+        - 125
+    - guard: GossipAttestationIsValid
+      actions:
+      - FilterDuplicateAttestations
+      - CollectAggregatableAttestations
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/attestation.go
+        function: ProcessAttestation
+        lines:
+        - 130
+        - 140
+    - guard: AttestationIsTooOldForGossip
+      actions:
+      - IgnoreDuplicateGossipMessage
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/attestation.go
+        function: ProcessAttestation
+        lines:
+        - 145
+        - 155
+    - guard: GossipAttestationIsInvalidForCurrentSlot
+      actions:
+      - DecreasePeerScore
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/attestation.go
+        function: ProcessAttestation
+        lines:
+        - 160
+        - 170
+  - id: regular_sync.processing_blob_sidecar_gossip
+    label: Processing Blob Sidecar Gossip
+    category: block
+    transitions:
+    - guard: BlobSidecarAlreadyKnown
+      actions:
+      - IgnoreDuplicateGossipMessage
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/blob_sidecar.go
+        function: ProcessBlobSidecar
+        lines:
+        - 100
+        - 110
+    - guard: BlobSidecarIsValid
+      actions:
+      - StoreBlobSidecar
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/blob_sidecar.go
+        function: ProcessBlobSidecar
+        lines:
+        - 115
+        - 125
+    - guard: NOT BlobSidecarIsValid
+      actions:
+      - DecreasePeerScore
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/blob_sidecar.go
+        function: ProcessBlobSidecar
+        lines:
+        - 130
+        - 140
+  - id: regular_sync.processing_gossip_sync_committee_message
+    label: Processing Gossip Sync Committee Message
+    category: sync
+    transitions:
+    - guard: GossipSyncCommitteeMessageIsValid
+      actions:
+      - ProcessSyncAggregate
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/core/altair/block.go
+        function: ProcessSyncAggregate
+        lines:
+        - 47
+        - 56
+    - guard: NOT GossipSyncCommitteeMessageIsValid
+      actions:
+      - DecreasePeerScore
+      next_state: regular_sync.sync_aggregate_validation_failure_handling
+      evidence:
+        file: beacon-chain/core/altair/block.go
+        function: ProcessSyncAggregate
+        lines:
+        - 47
+        - 56
+  - id: regular_sync.buffering_future_blocks_check_full
+    label: Buffering Future Blocks Check Full
+    category: operational
+    transitions:
+    - guard: BlockIsTimely
+      actions:
+      - ProcessFutureBlock
+      next_state: regular_sync.block_processing
+      evidence:
+        file: beacon-chain/sync/future_blocks.go
+        function: processFutureBlocks
+        lines:
+        - 50
+        - 60
+    - guard: FutureBlockQueueIsFull
+      actions:
+      - DropFutureBlock
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/future_blocks.go
+        function: addFutureBlock
+        lines:
+        - 65
+        - 75
+    - guard: BlockSlotExceedsFutureTolerance
+      actions:
+      - DropFutureBlock
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/future_blocks.go
+        function: addFutureBlock
+        lines:
+        - 80
+        - 90
+  - id: regular_sync.buffering_future_attestations
+    label: Buffering Future Attestations
+    category: operational
+    transitions:
+    - guard: IsAttestationDue
+      actions:
+      - ProcessGossipAttestation
+      next_state: regular_sync.gossip_attestation_processing
+      evidence:
+        file: beacon-chain/sync/future_attestations.go
+        function: processFutureAttestations
+        lines:
+        - 50
+        - 60
+    - guard: FutureAttestationQueueIsFull
+      actions:
+      - IgnoreDuplicateGossipMessage
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/future_attestations.go
+        function: addFutureAttestation
+        lines:
+        - 65
+        - 75
+  - id: regular_sync.requesting_missing_parents
+    label: Requesting Missing Parents
+    category: sync
+    transitions:
+    - guard: HasMissingParentBlocks
+      actions:
+      - PenalizePeerForBadBlock
+      - RequestBlocksFromNextPeer
+      next_state: regular_sync.requesting_missing_parents
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: handleMissingParents
+        lines:
+        - 300
+        - 320
+    - guard: BlockRootIsKnown
+      actions: []
+      next_state: regular_sync.block_processing
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: handleMissingParents
+        lines:
+        - 325
+        - 335
+    - guard: BlockImportFailed
+      actions:
+      - PenalizePeerForBadBlock
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: handleMissingParents
+        lines:
+        - 340
+        - 350
+  - id: regular_sync.awaiting_blob_sidecars
+    label: Awaiting Blob Sidecars
+    category: sync
+    transitions:
+    - guard: BlobsAreAvailableForBlock
+      actions: []
+      next_state: regular_sync.block_processing
+      evidence:
+        file: beacon-chain/sync/blob_sidecar.go
+        function: checkBlobSidecarsForBlock
+        lines:
+        - 200
+        - 210
+    - guard: BlobSidecarVerificationFailed
+      actions:
+      - DropInvalidBlobSidecars
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/blob_sidecar.go
+        function: checkBlobSidecarsForBlock
+        lines:
+        - 215
+        - 225
+    - guard: BlockImportFailed
+      actions:
+      - PenalizePeerForInvalidBlobSidecar
+      - RequestBlobSidecarsForBlock
+      next_state: regular_sync.awaiting_blob_sidecars
+      evidence:
+        file: beacon-chain/sync/blob_sidecar.go
+        function: RequestBlobSidecarsForBlock
+        lines:
+        - 230
+        - 240
+  - id: regular_sync.optimistic_block_import
+    label: Optimistic Block Import
+    category: exec
+    transitions:
+    - guard: PayloadStatusIsAccepted
+      actions:
+      - UpdateForkChoiceOnBlockImport
+      - SendForkchoiceUpdated
+      next_state: regular_sync.updating_fork_choice
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: handleOptimisticBlockResult
+        lines:
+        - 400
+        - 410
+    - guard: PayloadStatusIsInvalidBlockHash
+      actions:
+      - InvalidateBlockAndDescendants
+      - RollbackForkChoiceToLastValid
+      next_state: regular_sync.chain_reorganization_handling
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: handleOptimisticBlockResult
+        lines:
+        - 415
+        - 425
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - ProcessPayloadStatusSyncing
+      next_state: regular_sync.optimistic_block_import
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: handleOptimisticBlockResult
+        lines:
+        - 430
+        - 440
+    - guard: MaxOptimisticDepthExceeded
+      actions:
+      - PenalizeOptimisticChainTooDeep
+      next_state: regular_sync.range_sync_fallback
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: checkOptimisticDepth
+        lines:
+        - 445
+        - 455
+    - guard: ElReturnsUnknownPayloadStatus
+      actions:
+      - HandleUnknownPayloadStatus
+      - RollbackForkChoiceToLastValid
+      next_state: regular_sync.chain_reorganization_handling
+      evidence:
+        file: beacon-chain/sync/block.go
+        function: handleOptimisticBlockResult
+        lines:
+        - 460
+        - 470
+    - guard: ForkchoiceUpdateCallFailed
+      actions:
+      - HandleForkchoiceUpdateCallFailure
+      next_state: regular_sync.execution_engine_reconnection
+      evidence:
+        file: beacon-chain/execution/service.go
+        function: ForkchoiceUpdated
+        lines:
+        - 200
+        - 210
+  - id: regular_sync.updating_fork_choice
+    label: Updating Fork Choice
+    category: block
+    transitions:
+    - guard: BlockIsTimely
+      actions: []
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/blockchain/forkchoice.go
+        function: UpdateForkChoice
+        lines:
+        - 300
+        - 310
+  - id: regular_sync.chain_reorganization_handling
+    label: Chain Reorganization Handling
+    category: fork
+    transitions:
+    - guard: FinalizedCheckpointHasChanged
+      actions: []
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/blockchain/service.go
+        function: CheckForFinalizedCheckpointChanges
+        lines:
+        - 100
+        - 110
+    - guard: BlockIsFinalizedAndCannotBeReorged
+      actions:
+      - MarkBlockAsInvalid
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/blockchain/forkchoice.go
+        function: InvalidateBlockAndDescendants
+        lines:
+        - 400
+        - 410
+  - id: regular_sync.range_sync_fallback
+    label: Range Sync Fallback
+    category: sync
+    transitions:
+    - guard: RangeSyncCompleted
+      actions:
+      - SwitchToRegularSync
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/initial_sync.go
+        function: OnSyncComplete
+        lines:
+        - 100
+        - 110
+    - guard: RangeSyncStalled
+      actions:
+      - InitiateRangeSync
+      next_state: regular_sync.range_sync_fallback
+      evidence:
+        file: beacon-chain/sync/initial_sync.go
+        function: checkSyncStatus
+        lines:
+        - 115
+        - 125
+    - guard: RangeSyncPeerUnresponsive
+      actions:
+      - PenalizeAndRemoveUnresponsivePeer
+      - RequestBlocksFromNextPeer
+      next_state: regular_sync.range_sync_fallback
+      evidence:
+        file: beacon-chain/sync/initial_sync.go
+        function: handlePeerDisconnect
+        lines:
+        - 130
+        - 140
+  - id: regular_sync.execution_engine_reconnection
+    label: Execution Engine Reconnection
+    category: network
+    transitions:
+    - guard: ExecutionEngineIsOnlineAndSynced
+      actions: []
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/execution/service.go
+        function: monitorConnection
+        lines:
+        - 300
+        - 310
+    - guard: ExecutionEngineReportsCriticalError
+      actions:
+      - LogExecutionEngineError
+      next_state: regular_sync.execution_engine_reconnection
+      evidence:
+        file: beacon-chain/execution/service.go
+        function: handleEngineError
+        lines:
+        - 315
+        - 325
+    - guard: ExecutionEngineIsMisconfigured
+      actions:
+      - ReportExecutionEngineOffline
+      next_state: regular_sync.execution_engine_reconnection
+      evidence:
+        file: beacon-chain/execution/service.go
+        function: init
+        lines:
+        - 330
+        - 340
+  - id: regular_sync.sync_aggregate_validation_failure_handling
+    label: Sync Aggregate Validation Failure Handling
+    category: sync
+    transitions:
+    - guard: 'true'
+      actions: []
+      next_state: regular_sync.idle_gossip_processing
+      evidence:
+        file: beacon-chain/sync/sync_committee.go
+        function: ProcessSyncCommitteeMessage
+        lines:
+        - 150
+        - 160
+generated_at: '2026-05-09T20:43:39.172379+00:00'
+_iteration: 10
+_workflow: regular_sync

@@ -1,0 +1,376 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: The process of bulk-downloading blocks from peers to catch up to the
+    current chain head. This includes peer discovery, target selection, batch downloading,
+    validation, and import.
+  mode: ''
+  initial_state: initial_sync.starting
+  states:
+  - id: initial_sync.starting
+    label: Starting
+    category: entry
+    transitions:
+    - guard: ServiceStarted
+      actions:
+      - SubscribeToPeerEvents
+      - ScheduleStartupTimeout
+      next_state: initial_sync.discovering_peers
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/events/SyncStateTracker.java
+        function: doStart
+        lines:
+        - 155
+        - 159
+      method_calls:
+      - network.subscribeConnect
+      - asyncRunner.runAfterDelay
+      normalized_methods:
+      - DiscoverOrTrackPeers
+      - DetectSyncStall
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.discovering_peers
+    label: Discovering Peers
+    category: peer_gate
+    transitions:
+    - guard: IsConnectionManagerRunning
+      actions:
+      - SearchForDiscoveryPeers
+      next_state: initial_sync.discovering_peers
+      evidence:
+        file: networking/p2p/src/main/java/tech/pegasys/teku/networking/p2p/connection/ConnectionManager.java
+        function: searchForPeers
+        lines:
+        - 143
+        - 148
+      method_calls:
+      - discoveryService.searchForPeers
+      normalized_methods:
+      - DiscoverOrTrackPeers
+      scenario_ids: []
+      transition_type: normal
+    - guard: OnPeerConnected
+      actions:
+      - SubscribeToPeerStatusUpdates
+      - ScheduleStatusTimeout
+      next_state: initial_sync.selecting_target
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/chains/PeerChainTracker.java
+        function: start
+        lines:
+        - 59
+        - 65
+      method_calls:
+      - p2pNetwork.subscribeConnect
+      - peer.subscribeStatusUpdates
+      normalized_methods:
+      - DiscoverOrTrackPeers
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.selecting_target
+    label: Selecting Target
+    category: targeting
+    transitions:
+    - guard: '!peer.hasStatus()'
+      actions:
+      - DisconnectPeerForNoStatus
+      next_state: initial_sync.recovering
+      evidence:
+        file: networking/eth2/src/main/java/tech/pegasys/teku/networking/eth2/peers/Eth2PeerManager.java
+        function: ensureStatusReceived
+        lines:
+        - 254
+        - 259
+      method_calls:
+      - peer.disconnectCleanly
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+    - guard: OnPeerStatusUpdate
+      actions:
+      - UpdateTargetChains
+      next_state: initial_sync.selecting_target
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/chains/PeerChainTracker.java
+        function: onPeerStatusUpdate
+        lines:
+        - 86
+        - 96
+      method_calls:
+      - syncSourceFactory.getOrCreateSyncSource
+      - finalizedChains.onPeerStatusUpdated
+      normalized_methods:
+      - DiscoverOrTrackPeers
+      - SelectSyncTarget
+      scenario_ids: []
+      transition_type: normal
+    - guard: '!isRemoteChainValid'
+      actions:
+      - DisconnectPeerForIrrelevantNetwork
+      next_state: initial_sync.recovering
+      evidence:
+        file: networking/eth2/src/main/java/tech/pegasys/teku/networking/eth2/peers/PeerChainValidator.java
+        function: validate
+        lines:
+        - 86
+        - 92
+      method_calls:
+      - isRemoteChainValid
+      - peer.disconnectCleanly
+      normalized_methods:
+      - ValidatePeerStatus
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+    - guard: NoSuitablePeersFound
+      actions:
+      - ScheduleDelayedSyncRetry
+      next_state: initial_sync.selecting_target
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/singlepeer/SyncManager.java
+        function: executeSync
+        lines:
+        - 201
+        - 208
+      method_calls:
+      - findBestSyncPeer
+      - asyncRunner.getDelayedFuture
+      normalized_methods:
+      - SelectSyncTarget
+      - RetryRangeRequest
+      scenario_ids: []
+      transition_type: error
+    - guard: IsNewSyncTarget
+      actions:
+      - StartSyncProcess
+      next_state: initial_sync.syncing_blocks
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/SyncController.java
+        function: startSync
+        lines:
+        - 146
+        - 155
+      method_calls:
+      - startSync
+      normalized_methods:
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: normal
+    - guard: OnGoodbyeMessage
+      actions:
+      - DisconnectPeer
+      next_state: initial_sync.recovering
+      evidence:
+        file: networking/eth2/src/main/java/tech/pegasys/teku/networking/eth2/rpc/beaconchain/methods/GoodbyeMessageHandler.java
+        function: onIncomingMessage
+        lines:
+        - 48
+        - 49
+      method_calls:
+      - eth2Peer.disconnectImmediately
+      normalized_methods:
+      - PenalizePeer
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.syncing_blocks
+    label: Syncing Blocks
+    category: download
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - RequestBlocksAndBlobSidecarsByRange
+      next_state: initial_sync.syncing_blocks
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/historical/HistoricalBatchFetcher.java
+        function: run
+        lines:
+        - 145
+      method_calls:
+      - SafeFuture.asyncDoWhile
+      normalized_methods:
+      - FetchBlocksByRange
+      - FetchBlobSidecarsByRange
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsResponseChunkTimeout
+      actions:
+      - AbortRpcRequest
+      next_state: initial_sync.recovering
+      evidence:
+        file: networking/eth2/src/main/java/tech/pegasys/teku/networking/eth2/rpc/core/Eth2OutgoingRequestHandler.java
+        function: ensureNextResponseChunkArrivesInTime
+        lines:
+        - 259
+        - 265
+      method_calls:
+      - abortRequest
+      normalized_methods:
+      - AbortOrRestartSync
+      scenario_ids: []
+      transition_type: error
+    - guard: IsReadCompleteTimeout
+      actions:
+      - AbortRpcRequest
+      next_state: initial_sync.recovering
+      evidence:
+        file: networking/eth2/src/main/java/tech/pegasys/teku/networking/eth2/rpc/core/Eth2OutgoingRequestHandler.java
+        function: ensureReadCompleteArrivesInTime
+        lines:
+        - 275
+        - 280
+      method_calls:
+      - abortRequest
+      normalized_methods:
+      - AbortOrRestartSync
+      scenario_ids: []
+      transition_type: error
+    - guard: DownloadComplete
+      actions:
+      - ProcessDownloadedBlocks
+      next_state: initial_sync.processing_batch
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/historical/HistoricalBatchFetcher.java
+        function: run
+        lines:
+        - 155
+      method_calls:
+      - complete
+      normalized_methods:
+      - ValidateBlockBatch
+      scenario_ids: []
+      transition_type: normal
+    - guard: StallCheckInterval
+      actions:
+      - PerformStallCheck
+      next_state: initial_sync.syncing_blocks
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/SyncStallDetector.java
+        function: doStart
+        lines:
+        - 119
+        - 122
+      method_calls:
+      - asyncRunner.runWithFixedDelay
+      - performStallCheck
+      normalized_methods:
+      - DetectSyncStall
+      scenario_ids:
+      - stall-detector-restart
+      transition_type: normal
+  - id: initial_sync.processing_batch
+    label: Processing Batch
+    category: apply
+    transitions:
+    - guard: IsParentRootMismatch
+      actions:
+      - MarkBatchInvalid
+      next_state: initial_sync.recovering
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/batches/SyncSourceBatch.java
+        function: validateNewBlocks
+        lines:
+        - 365
+        - 370
+      method_calls:
+      - validateNewBlocks
+      normalized_methods:
+      - ValidateBlockBatch
+      - AbortOrRestartSync
+      scenario_ids: []
+      transition_type: error
+    - guard: ShouldLatestBlockCompleteBatchButIsIncomplete
+      actions:
+      - DisconnectPeerForInvalidBatch
+      next_state: initial_sync.recovering
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/historical/HistoricalBatchFetcher.java
+        function: complete
+        lines:
+        - 170
+        - 174
+      method_calls:
+      - latestBlockShouldCompleteBatch
+      - peer.disconnectCleanly
+      normalized_methods:
+      - ValidateBlockBatch
+      - PenalizePeer
+      scenario_ids:
+      - invalid-batch-peer-penalty
+      transition_type: error
+    - guard: IsExecutionPayloadFailure
+      actions:
+      - LogExecutionError
+      next_state: initial_sync.recovering
+      evidence:
+        file: ethereum/statetransition/src/main/java/tech/pegasys/teku/statetransition/block/BlockManager.java
+        function: handleBlockImport
+        lines:
+        - 256
+        - 262
+      method_calls:
+      - failedPayloadExecutionSubscribers.deliver
+      normalized_methods:
+      - AbortOrRestartSync
+      scenario_ids: []
+      transition_type: error
+    - guard: IsBlockImportFailure
+      actions:
+      - FailSyncChain
+      next_state: initial_sync.recovering
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/singlepeer/PeerSync.java
+        function: handleFailedRequestToPeer
+        lines:
+        - 256
+        - 260
+      method_calls:
+      - handleFailedRequestToPeer
+      normalized_methods:
+      - PenalizePeer
+      - AbortOrRestartSync
+      scenario_ids: []
+      transition_type: error
+    - guard: BatchImportSuccessful
+      actions:
+      - ImportBlockBatch
+      next_state: initial_sync.syncing_blocks
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/historical/HistoricalBatchFetcher.java
+        function: complete
+        lines:
+        - 166
+        - 168
+      method_calls:
+      - importBatch
+      normalized_methods:
+      - ApplyBlockBatch
+      - AdvanceSyncProgress
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.recovering
+    label: Recovering
+    category: recovery
+    transitions:
+    - guard: OnPeerDisconnectedEvent
+      actions:
+      - RemovePeerFromTracking
+      next_state: initial_sync.selecting_target
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/multipeer/chains/PeerChainTracker.java
+        function: onPeerDisconnected
+        lines:
+        - 78
+        - 82
+      method_calls:
+      - finalizedChains.onPeerDisconnected
+      - nonfinalizedChains.onPeerDisconnected
+      - syncSourceFactory.onPeerDisconnected
+      normalized_methods:
+      - ClearStaleSyncState
+      scenario_ids: []
+      transition_type: error
+generated_at: '2026-06-26T04:14:25.670744+00:00'
+_iteration: 4
+_workflow: initial_sync

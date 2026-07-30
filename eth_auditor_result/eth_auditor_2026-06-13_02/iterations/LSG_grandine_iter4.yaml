@@ -1,0 +1,750 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync State Machine
+  description: Bulk-downloads blocks via BeaconBlocksByRange and advances local head
+    to network tip.
+  mode: forward
+  initial_state: initial_sync.idle
+  states:
+  - id: initial_sync.idle
+    label: Idle/Discovery Mode
+    category: sync_idle
+    transitions:
+    - guard: IsSyncEnabled
+      actions:
+      - BuildForwardSyncBatches
+      next_state: initial_sync.waiting_for_peers
+      evidence:
+        file: p2p/src/sync_manager.rs
+        function: build_forward_sync_batches
+        lines:
+        - 498
+        - 510
+      scenario_ids: []
+  - id: initial_sync.waiting_for_peers
+    label: Identifying suitable sync peers
+    category: sync_peer_selection
+    transitions:
+    - guard: IsPeerSyncSuitable
+      actions:
+      - RequestBlocksByRange
+      - RequestBlobsAndBlocksIfReady
+      next_state: initial_sync.fetching_blocks
+      evidence:
+        file: p2p/src/network.rs
+        function: request_blocks_by_range
+        lines:
+        - 2324
+        - 2339
+      scenario_ids: []
+    - guard: IsSyncChainDone
+      actions:
+      - SetForwardSynced
+      next_state: initial_sync.completed
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: set_forward_synced
+        lines:
+        - 1379
+        - 1400
+      scenario_ids: []
+  - id: initial_sync.fetching_blocks
+    label: Fetching blocks over network
+    category: sync_downloading
+    transitions:
+    - guard: IsHistoricalBatchComplete
+      actions:
+      - ProcessChainSegment
+      next_state: initial_sync.verify_and_import
+      evidence: null
+      scenario_ids: []
+    - guard: IsTooLateInMillis
+      actions:
+      - ReportPeer
+      next_state: initial_sync.stalled
+      evidence: null
+      scenario_ids:
+      - sync_stall
+  - id: initial_sync.verify_and_import
+    label: Verifying and importing blocks to ForkChoice
+    category: sync_importing
+    transitions:
+    - guard: IsPoisoned
+      actions:
+      - SetBadBlock
+      - ReportPeer
+      next_state: initial_sync.stalled
+      evidence: null
+      scenario_ids: []
+    - guard: CheckBlockConsistency
+      actions:
+      - ApplyBlock
+      next_state: initial_sync.waiting_for_peers
+      evidence: null
+      scenario_ids: []
+  - id: initial_sync.stalled
+    label: Stalled sync recovery
+    category: sync_stalled
+    transitions:
+    - guard: IsSyncEnabled
+      actions:
+      - RequestCustodyGroupBackfill
+      next_state: initial_sync.waiting_for_peers
+      evidence:
+        file: p2p/src/block_sync_service.rs
+        function: request_custody_group_backfill
+        lines:
+        - 1014
+        - 1030
+      scenario_ids: []
+  - id: initial_sync.completed
+    label: Sync fully complete
+    category: sync_completed
+    transitions:
+    - guard: IsSyncChainDone
+      actions: []
+      next_state: initial_sync.idle
+      evidence: null
+      scenario_ids: []
+- id: regular_sync
+  name: Regular Sync
+  description: Processes blocks received from GossipSub, validates execution payloads,
+    checks for reorgs, and notifies the execution engine.
+  mode: active
+  initial_state: regular_sync.idle
+  states:
+  - id: regular_sync.idle
+    label: Idle State
+    category: execution
+    transitions:
+    - guard: ValidateGossipRules
+      actions:
+      - VerifyBlockForGossip
+      next_state: regular_sync.gossip_validation
+      evidence:
+        file: fork_choice_control/src/tasks.rs
+        function: run
+        lines:
+        - 162
+        - 186
+      scenario_ids: []
+  - id: regular_sync.gossip_validation
+    label: Gossip Block Validation
+    category: validation
+    transitions:
+    - guard: IsBlockBlacklisted
+      actions:
+      - ReportPeer
+      next_state: regular_sync.idle
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: validate_block_for_gossip
+        lines:
+        - 1113
+        - 1137
+      scenario_ids: []
+    - guard: ParentBlockNotInCanonicalChain
+      actions:
+      - DelayBlockUntilParent
+      next_state: regular_sync.awaiting_parent
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: delay_block_until_parent
+        lines:
+        - 2641
+        - 2650
+      scenario_ids: []
+    - guard: AreBlobsAvailable
+      actions: []
+      next_state: regular_sync.awaiting_blobs
+      evidence:
+        file: fork_choice_control/src/helpers.rs
+        function: on_block_with_missing_blobs
+        lines:
+        - 365
+        - 413
+      scenario_ids: []
+    - guard: ValidateGossipRules
+      actions:
+      - AcceptBlock
+      next_state: regular_sync.block_application
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: accept_block
+        lines:
+        - 2068
+        - 2398
+      scenario_ids: []
+  - id: regular_sync.awaiting_parent
+    label: Awaiting Parent Block
+    category: sync
+    transitions:
+    - guard: ValidateGossipRules
+      actions:
+      - VerifyBlockForGossip
+      next_state: regular_sync.gossip_validation
+      evidence:
+        file: fork_choice_control/src/tasks.rs
+        function: run
+        lines:
+        - 162
+        - 186
+      scenario_ids: []
+  - id: regular_sync.awaiting_blobs
+    label: Awaiting Blob Sidecars
+    category: sync
+    transitions:
+    - guard: ValidateBlobSidecarWithState
+      actions:
+      - HandleBlobSidecar
+      next_state: regular_sync.block_application
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_blob_sidecar
+        lines:
+        - 1399
+        - 1542
+      scenario_ids: []
+  - id: regular_sync.block_application
+    label: Applying Block to Fork Choice
+    category: fork_choice
+    transitions:
+    - guard: ValidateGossipRules
+      actions:
+      - ApplyBlock
+      next_state: regular_sync.fork_choice_update
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: apply_block
+        lines:
+        - 2375
+        - 2501
+      scenario_ids: []
+  - id: regular_sync.fork_choice_update
+    label: Fork Choice Update Processing
+    category: fork_choice
+    transitions:
+    - guard: DetectReorg
+      actions:
+      - SendChainReorgEvent
+      - NotifyForkchoiceUpdated
+      next_state: regular_sync.idle
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: notify_about_reorganization
+        lines:
+        - 2543
+        - 2580
+      scenario_ids:
+      - reorg_during_sync
+    - guard: ValidateGossipRules
+      actions:
+      - NotifyForkchoiceUpdated
+      next_state: regular_sync.idle
+      evidence:
+        file: fork_choice_control/src/controller.rs
+        function: on_notified_fork_choice_update
+        lines:
+        - 384
+        - 390
+      scenario_ids: []
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state and block, verifies state root, and syncs forward to head before backfilling
+    historic blocks.
+  mode: sync
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Initialization of Checkpoint Sync Process
+    category: state
+    transitions:
+    - guard: IsUsingCheckpointSync
+      actions:
+      - LoadStateAndBlocksFromCheckpoint
+      next_state: checkpoint_sync.checking_local
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+      scenario_ids: []
+  - id: checkpoint_sync.checking_local
+    label: Verifying Local Cache for Checkpoint State
+    category: state
+    transitions:
+    - guard: ContainsCheckpointState
+      actions: []
+      next_state: checkpoint_sync.initializing_anchor
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+      scenario_ids: []
+    - guard: IsUsingCheckpointSync
+      actions:
+      - FetchStateFromCheckpointUrl
+      next_state: checkpoint_sync.fetching_remote
+      evidence:
+        file: fork_choice_control/src/storage.rs
+        function: load
+        lines:
+        - 105
+        - 231
+      scenario_ids: []
+  - id: checkpoint_sync.fetching_remote
+    label: Fetching Finalized Anchor State from Remote URL
+    category: network
+    transitions:
+    - guard: IsUsingCheckpointSync
+      actions:
+      - FetchStateFromCheckpointUrl
+      next_state: checkpoint_sync.verify_weak_subjectivity
+      evidence:
+        file: fork_choice_control/src/checkpoint_sync.rs
+        function: load_finalized_from_remote
+        lines:
+        - 22
+        - 62
+      scenario_ids: []
+  - id: checkpoint_sync.verify_weak_subjectivity
+    label: Validating the Downloaded Remote Checkpoint Root
+    category: validation
+    transitions:
+    - guard: VerifyWeakSubjectivityCheckpoint
+      actions:
+      - CheckAndPersistAnchorState
+      next_state: checkpoint_sync.initializing_anchor
+      evidence: null
+      scenario_ids: []
+  - id: checkpoint_sync.initializing_anchor
+    label: Setting Anchor Block and State in Fork Choice
+    category: fork
+    transitions:
+    - guard: IsSyncEnabled
+      actions:
+      - StoreInitialAnchor
+      - InitForkChoiceFromAnchor
+      next_state: checkpoint_sync.forward_sync
+      evidence: null
+      scenario_ids: []
+  - id: checkpoint_sync.forward_sync
+    label: Synchronizing Forward to Head Chain Tip
+    category: sync
+    transitions:
+    - guard: IsCheckpointSynced
+      actions:
+      - SetForwardSynced
+      - SyncBackfillRange
+      next_state: checkpoint_sync.backfill_sync
+      evidence: null
+      scenario_ids: []
+  - id: checkpoint_sync.backfill_sync
+    label: Backfilling Historical State Back to Genesis
+    category: sync
+    transitions:
+    - guard: IsBackfillSyncCompleted
+      actions:
+      - SetBackSynced
+      next_state: checkpoint_sync.completed
+      evidence:
+        file: p2p/src/back_sync.rs
+        function: verify_from_checkpoint
+        lines:
+        - 410
+        - 503
+      scenario_ids: []
+  - id: checkpoint_sync.completed
+    label: Checkpoint Sync Completed
+    category: state
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generation Duty
+  description: Validator duty execution workflow for generating, signing, and broadcasting
+    attestations.
+  mode: validator
+  initial_state: attestation_generate.idle
+  states:
+  - id: attestation_generate.idle
+    label: Idle Waiting
+    category: idle
+    transitions:
+    - guard: IsValidatorActiveAndUnslashed
+      actions:
+      - AttestAndStartAggregating
+      next_state: attestation_generate.waiting_for_slot_one_third
+      evidence:
+        file: validator/src/validator.rs
+        function: attest_and_start_aggregating
+        lines:
+        - 1121
+        - 1135
+      scenario_ids:
+      - slashing_sign_order
+  - id: attestation_generate.waiting_for_slot_one_third
+    label: Waiting for Slot Offset
+    category: time
+    transitions:
+    - guard: VerifyTime
+      actions:
+      - ProduceAttestation
+      next_state: attestation_generate.produce_attestation
+      evidence: null
+      scenario_ids: []
+  - id: attestation_generate.produce_attestation
+    label: Produce Unsigned Attestation
+    category: validator
+    transitions:
+    - guard: RequiresLocalSlashingProtection
+      actions:
+      - StoreSlashingProtectionAttestation
+      next_state: attestation_generate.checking_slashing_protection
+      evidence: null
+      scenario_ids: []
+    - guard: IsAttestationIncomplete
+      actions:
+      - HandleAttestationVerificationFailure
+      next_state: attestation_generate.failed
+      evidence: null
+      scenario_ids: []
+  - id: attestation_generate.checking_slashing_protection
+    label: Slashing Verification
+    category: validation
+    transitions:
+    - guard: SlashableAttestationCheck
+      actions:
+      - HandleAttestationVerificationFailure
+      next_state: attestation_generate.failed
+      evidence:
+        file: slasher/src/attestations.rs
+        function: find_slashing
+        lines:
+        - 63
+        - 75
+      scenario_ids:
+      - slashing_sign_order
+    - guard: IsValidatorActiveAndUnslashed
+      actions:
+      - SignAttestation
+      next_state: attestation_generate.sign_attestation
+      evidence:
+        file: signer/src/signer.rs
+        function: sign_triples_without_slashing_protection
+        lines:
+        - 414
+        - 430
+      scenario_ids:
+      - slashing_sign_order
+  - id: attestation_generate.sign_attestation
+    label: Sign Attestation Data
+    category: signer
+    transitions:
+    - guard: VerifySignatures
+      actions:
+      - PublishBeaconAttestation
+      next_state: attestation_generate.publish_attestation
+      evidence:
+        file: signer/src/signer.rs
+        function: sign_triples_without_slashing_protection
+        lines:
+        - 414
+        - 420
+      scenario_ids: []
+  - id: attestation_generate.publish_attestation
+    label: Broadcasting Attestation
+    category: network
+    transitions:
+    - guard: ValidateOnAttestation
+      actions:
+      - SendUnaggregatedAttestation
+      next_state: attestation_generate.idle
+      evidence:
+        file: http_api/src/standard.rs
+        function: wait_for_validation
+        lines:
+        - 3909
+        - 3921
+      scenario_ids: []
+  - id: attestation_generate.failed
+    label: Execution Failure State
+    category: error
+    transitions:
+    - guard: IsValidatorActiveAndUnslashed
+      actions:
+      - DiscardPreviousSlotAttestations
+      next_state: attestation_generate.idle
+      evidence: null
+      scenario_ids:
+      - slashing_sign_order
+- id: block_generate
+  name: Block Proposal Generation
+  description: Handles the extraction of EL payloads, assembly of consensus data,
+    slashing safety checks, block signing, and gossip network propagation.
+  mode: validator
+  initial_state: block_generate.init
+  states:
+  - id: block_generate.init
+    label: Initiating Block Proposal
+    category: init
+    transitions:
+    - guard: IsValidatorActiveAndUnslashed
+      actions:
+      - NotifyForkchoiceUpdated
+      next_state: block_generate.notifying_el
+      evidence: null
+      scenario_ids: []
+  - id: block_generate.notifying_el
+    label: Notifying Execution Engine
+    category: execution
+    transitions:
+    - guard: IsAfterAltairFork
+      actions:
+      - BuildBlindedBeaconBlock
+      next_state: block_generate.assembled_skeleton
+      evidence: null
+      scenario_ids: []
+  - id: block_generate.assembled_skeleton
+    label: Assembled Block Skeleton
+    category: assembly
+    transitions:
+    - guard: IsForkPostBellatrix
+      actions:
+      - ProcessExecutionPayload
+      next_state: block_generate.packaged_operations
+      evidence:
+        file: block_producer/src/block_producer.rs
+        function: local_execution_payload_result
+        lines:
+        - 1716
+        - 1814
+      scenario_ids: []
+  - id: block_generate.packaged_operations
+    label: Packaged Operations
+    category: signing
+    transitions:
+    - guard: RequiresLocalSlashingProtection
+      actions:
+      - SignBeaconBlock
+      next_state: block_generate.publishing
+      evidence:
+        file: validator/src/slot_head.rs
+        function: sign_beacon_block
+        lines:
+        - 182
+        - 229
+      scenario_ids: []
+  - id: block_generate.publishing
+    label: Publishing Signed Block
+    category: network
+    transitions:
+    - guard: VerifySignatures
+      actions:
+      - ProposeBeaconBlock
+      next_state: block_generate.completed
+      evidence:
+        file: validator/src/validator.rs
+        function: propose
+        lines:
+        - 773
+        - 1106
+      scenario_ids: []
+  - id: block_generate.completed
+    label: Proposal Completed
+    category: terminal
+    transitions: []
+- id: aggregate
+  name: Attestation Aggregation Workflow
+  description: Determines aggregator role, collects committee signatures, generates
+    AggregateAndProof, and publishes to the network.
+  mode: active
+  initial_state: aggregate.init
+  states:
+  - id: aggregate.init
+    label: Initialize Aggregation Stage
+    category: init
+    transitions:
+    - guard: IsFullyValidatedHead
+      actions:
+      - AttestAndStartAggregating
+      next_state: aggregate.attesting
+      evidence:
+        file: validator/src/validator.rs
+        function: attest_and_start_aggregating
+        lines:
+        - 1121
+        - 1133
+      scenario_ids: []
+  - id: aggregate.attesting
+    label: Attesting in Slot
+    category: attest
+    transitions:
+    - guard: HasAttestedInCurrentSlot
+      actions:
+      - GetBestAggregateAttestationByDataRoot
+      next_state: aggregate.idle
+      evidence:
+        file: validator/src/validator.rs
+        function: attest_and_start_aggregating
+        lines:
+        - 1135
+        - 1138
+      scenario_ids: []
+  - id: aggregate.idle
+    label: Idle and Accumulating Stage
+    category: collect
+    transitions:
+    - guard: IsAggregatorFromCommitteeLength
+      actions:
+      - ProduceUnaggregatedAttestation
+      next_state: aggregate.publishing
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_aggregates_and_proofs
+        lines:
+        - 1281
+        - 1300
+      scenario_ids: []
+  - id: aggregate.publishing
+    label: Publishing Aggregated Attestations
+    category: aggregate
+    transitions:
+    - guard: IsAggregatorFromCommitteeLength
+      actions:
+      - PublishAttestationsAndAggregates
+      next_state: aggregate.done
+      evidence:
+        file: validator/src/validator.rs
+        function: publish_aggregates_and_proofs
+        lines:
+        - 1281
+        - 1310
+      scenario_ids: []
+  - id: aggregate.done
+    label: Aggregation Completed
+    category: completed
+    transitions: []
+- id: execute_layer_relation
+  name: Execute Layer Relation (Engine API)
+  description: Processes execution payloads, triggers forkchoice updates, and invalidates
+    descendants upon encountering invalid payloads.
+  mode: active
+  initial_state: execute_layer_relation.idle
+  states:
+  - id: execute_layer_relation.idle
+    label: Idle State
+    category: execution
+    transitions:
+    - guard: IsForkPostBellatrix
+      actions:
+      - OnNotifiedNewPayload
+      next_state: execute_layer_relation.new_payload_received
+      evidence:
+        file: eth1_api/src/execution_service.rs
+        function: notify_new_payload
+        lines:
+        - 198
+        - 229
+      scenario_ids: []
+    - guard: IsMergeTransitionComplete
+      actions:
+      - NotifyForkchoiceUpdated
+      next_state: execute_layer_relation.forkchoice_update_triggered
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: notify_forkchoice_updated
+        lines:
+        - 2586
+        - 2609
+      scenario_ids: []
+  - id: execute_layer_relation.new_payload_received
+    label: New Payload Received
+    category: execution
+    transitions:
+    - guard: StoreContainsBlock
+      actions:
+      - HandleNotifiedNewPayload
+      next_state: execute_layer_relation.evaluating_payload_status
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_notified_new_payload
+        lines:
+        - 1906
+        - 1915
+      scenario_ids: []
+    - guard: IsForkPostBellatrix
+      actions:
+      - DelayPayloadStatusUntilBlock
+      next_state: execute_layer_relation.delaying_payload
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_notified_new_payload
+        lines:
+        - 1906
+        - 1915
+      scenario_ids: []
+  - id: execute_layer_relation.evaluating_payload_status
+    label: Evaluating Payload Status
+    category: validation
+    transitions:
+    - guard: IsInvalidBlock
+      actions:
+      - RemoveAllDescendants
+      next_state: execute_layer_relation.invalid_payload_cascade
+      evidence:
+        file: fork_choice_store/src/store.rs
+        function: invalidate_block_and_descendant_payloads
+        lines:
+        - 3639
+        - 3664
+      scenario_ids: []
+    - guard: StoreContainsBlock
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence: null
+      scenario_ids: []
+  - id: execute_layer_relation.delaying_payload
+    label: Delaying Payload
+    category: execution
+    transitions:
+    - guard: StoreContainsBlock
+      actions:
+      - HandleNotifiedNewPayload
+      next_state: execute_layer_relation.evaluating_payload_status
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_notified_new_payload
+        lines:
+        - 1906
+        - 1915
+      scenario_ids: []
+  - id: execute_layer_relation.invalid_payload_cascade
+    label: Invalid Payload Cascade
+    category: recovery
+    transitions:
+    - guard: IsForkPostBellatrix
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence: null
+      scenario_ids: []
+  - id: execute_layer_relation.forkchoice_update_triggered
+    label: Forkchoice Update Triggered
+    category: execution
+    transitions:
+    - guard: IsMergeTransitionComplete
+      actions:
+      - HandleNotifiedForkchoiceUpdateResult
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: fork_choice_control/src/mutator.rs
+        function: handle_notified_forkchoice_update_result
+        lines:
+        - 1887
+        - 1904
+      scenario_ids: []
+generated_at: '2026-06-13T02:37:12.047340+00:00'
+_iteration: 4
+_workflow: execute_layer_relation

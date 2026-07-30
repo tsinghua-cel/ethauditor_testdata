@@ -1,0 +1,1412 @@
+workflows:
+- id: initial_sync
+  name: Initial Forward Block Synchronization
+  description: Initializes forward sync services and progressively requests blocks
+    to catch the node's local chain up with peers ahead in the network.
+  mode: state_machine
+  initial_state: initial_sync.start
+  states:
+  - id: initial_sync.start
+    label: Initialize Forward Sync
+    category: init
+    transitions:
+    - guard: MinSyncPeersConnected
+      actions:
+      - DiscoverPeers
+      next_state: initial_sync.eval_peer_head
+      evidence: null
+  - id: initial_sync.eval_peer_head
+    label: Evaluate Peer Sync Threshold
+    category: eval
+    transitions:
+    - guard: SyncTargetIsHigherThanLocal
+      actions:
+      - UpdateSyncProgress
+      - SelectAlternatePeer
+      next_state: initial_sync.syncing
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/forward/singlepeer/SyncManager.java
+        function: isPeerSyncSuitable
+        lines:
+        - 272
+        - 283
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: return !peersWithSyncErrors.contains(peer.getId()) && peerStatusIsConsistentWithOurNode(peerStatus)
+          && peerIsAheadOfOurNode(peerStatus, ourFinalizedEpoch);
+    - guard: BackfillIsComplete
+      actions:
+      - LogSyncProgress
+      next_state: initial_sync.completed
+      evidence: null
+  - id: initial_sync.syncing
+    label: Process Forward Sync Batch
+    category: sync
+    transitions:
+    - guard: SyncBatchIsContinuous
+      actions:
+      - ProcessSyncBatch
+      - FetchBlobsByRange
+      next_state: initial_sync.eval_peer_head
+      evidence: null
+    - guard: PeerReturnedEmptyBatch
+      actions:
+      - DecreasePeerScore
+      - SelectAlternatePeer
+      next_state: initial_sync.eval_peer_head
+      evidence: null
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      - SelectAlternatePeer
+      next_state: initial_sync.eval_peer_head
+      evidence: null
+  - id: initial_sync.completed
+    label: Sync Completely Caught Up
+    category: done
+    transitions: []
+- id: regular_sync
+  name: regular_sync
+  description: Regular sync workflow processing block gossip and state transitions.
+  mode: continuous
+  initial_state: regular_sync.idle
+  states:
+  - id: regular_sync.idle
+    label: Idle
+    category: network
+    transitions:
+    - guard: GossipTopicIsSupported
+      actions: []
+      next_state: regular_sync.block_received
+      evidence: null
+    - guard: GossipTopicIsSubscribed
+      actions: []
+      next_state: regular_sync.attestation_received
+      evidence: null
+  - id: regular_sync.block_received
+    label: Block Received
+    category: block
+    transitions:
+    - guard: BlockIsAlreadyKnown
+      actions:
+      - RejectDuplicateBlock
+      next_state: regular_sync.idle
+      evidence: null
+    - guard: BlockIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: regular_sync.idle
+      evidence: null
+    - guard: ParentBlockIsUnknown
+      actions:
+      - FetchMissingParent
+      next_state: regular_sync.idle
+      evidence: null
+    - guard: BlockSignatureIsValid
+      actions: []
+      next_state: regular_sync.apply_transition
+      evidence: null
+  - id: regular_sync.apply_transition
+    label: Apply Transition
+    category: state
+    transitions:
+    - guard: BlockFailsStateTransition
+      actions:
+      - DropInvalidBlock
+      next_state: regular_sync.idle
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/cli/subcommand/TransitionCommand.java
+        function: processStateTransition
+        lines:
+        - 146
+        - 153
+        is_production: true
+        line_verified: false
+        test_reason: CLI subcommand, but represents state transition catch logic
+        excerpt: catch (final StateTransitionException | EpochProcessingException
+          | SlotProcessingException e)
+    - guard: StateIsCached
+      actions:
+      - ApplyStateTransition
+      next_state: regular_sync.fork_choice_update
+      evidence:
+        file: teku/src/main/java/tech/pegasys/teku/cli/subcommand/TransitionCommand.java
+        function: processStateTransition
+        lines:
+        - 144
+        is_production: true
+        line_verified: false
+        test_reason: CLI subcommand applying transition
+        excerpt: BeaconState result = transition.applyTransition(spec, state);
+  - id: regular_sync.fork_choice_update
+    label: Fork Choice Update
+    category: fork
+    transitions:
+    - guard: NewHeadIsOnDifferentFork
+      actions:
+      - EmitChainReorgEvent
+      - ReorganizeChain
+      next_state: regular_sync.idle
+      evidence: null
+    - guard: IsTimelyBlock
+      actions:
+      - ApplyProposerBoost
+      - UpdateHead
+      next_state: regular_sync.idle
+      evidence: null
+  - id: regular_sync.attestation_received
+    label: Attestation Received
+    category: validation
+    transitions:
+    - guard: SignatureIsValid
+      actions:
+      - ProcessAttestation
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: processAttestation
+        lines:
+        - 586
+        - 587
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: attestationManager.addAttestation(validatableAttestation, Optional.empty())
+  - id: regular_sync.sync_batch
+    label: Process Sync Batch
+    category: network
+    transitions:
+    - guard: SyncBatchIsContinuous
+      actions:
+      - ProcessSyncBatch
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon/sync/src/main/java/tech/pegasys/teku/beacon/sync/historical/HistoricalBatchFetcher.java
+        function: processBlock
+        lines:
+        - 483
+        - 485
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if (!block.getParentRoot().equals(previousBlock.get().getRoot()))
+          { throw new InvalidResponseException
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Fast bootstrap from a trusted finalized checkpoint and historical backfill
+    initialization.
+  mode: initial_sync
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Initialize Checkpoint Sync
+    category: initial
+    transitions:
+    - guard: NodeIsSyncing
+      actions:
+      - FetchCheckpointState
+      next_state: checkpoint_sync.fetch_anchor
+      evidence:
+        file: ethereum/networks/src/main/java/tech/pegasys/teku/networks/Eth2NetworkConfiguration.java
+        function: checkpointSyncUrl
+        lines:
+        - 615
+        - 622
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.fetch_anchor
+    label: Fetch Anchor State
+    category: sync
+    transitions:
+    - guard: CheckpointStateMatchesBlock
+      actions:
+      - ApplyStateTransition
+      next_state: checkpoint_sync.validate_anchor
+      evidence:
+        file: data/dataexchange/src/main/java/tech/pegasys/teku/data/eraFileFormat/EraFile.java
+        function: getBlock
+        lines:
+        - 120
+        - 131
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.validate_anchor
+    label: Validate Anchor Point
+    category: validation
+    transitions:
+    - guard: CheckpointIsWithinWSPeriod
+      actions:
+      - InitializeAnchorState
+      next_state: checkpoint_sync.initialize_forkchoice
+      evidence:
+        file: services/beaconchain/src/main/java/tech/pegasys/teku/services/beaconchain/WeakSubjectivityInitializer.java
+        function: validateAnchorIsWithinWeakSubjectivityPeriod
+        lines:
+        - 151
+        - 179
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: ''
+    - guard: WeakSubjectivityCheckFailed
+      actions:
+      - ClearFailedCheckpointFetch
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: infrastructure/logging/src/main/java/tech/pegasys/teku/infrastructure/logging/WeakSubjectivityLogger.java
+        function: finalizedCheckpointOutsideOfWeakSubjectivityPeriod
+        lines:
+        - 59
+        - 66
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: ''
+    - guard: BlockIsFromPastSlot
+      actions:
+      - ProcessEmptySlot
+      next_state: checkpoint_sync.vuln_empty_slot_dos
+      evidence:
+        file: services/beaconchain/src/main/java/tech/pegasys/teku/services/beaconchain/WeakSubjectivityInitializer.java
+        function: validateAnchorIsWithinWeakSubjectivityPeriod
+        lines:
+        - 159
+        - 163
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.vuln_empty_slot_dos
+    label: '[VULN] Unbounded empty slot processing | exploit_chain: actor=malicious
+      provider, trigger=serve a state with extremely old slot, path=validateAnchorIsWithinWeakSubjectivityPeriod->processSlots,
+      impact=node crash'
+    category: error
+    transitions: []
+  - id: checkpoint_sync.initialize_forkchoice
+    label: Initialize Fork Choice
+    category: state
+    transitions:
+    - guard: StateIsCached
+      actions:
+      - InitializeForkChoiceFromAnchor
+      - StartHistoricalSync
+      next_state: checkpoint_sync.completed
+      evidence:
+        file: storage/src/main/java/tech/pegasys/teku/storage/server/kvstore/dataaccess/KvStoreCombinedDaoAdapter.java
+        function: setWeakSubjectivityCheckpoint
+        lines:
+        - 495
+        - 498
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.completed
+    label: Checkpoint Sync Completed
+    category: terminal
+    transitions: []
+  - id: checkpoint_sync.failed
+    label: Checkpoint Sync Failed
+    category: error
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generation
+  description: Validator client scheduling, creation, slashing check, and pooling
+    of an attestation duty.
+  mode: validator
+  initial_state: duty_scheduling
+  states:
+  - id: duty_scheduling
+    label: Duty Scheduling
+    category: validator
+    transitions:
+    - guard: AttesterDutyIsUnknown
+      actions:
+      - ScheduleAttestationDuties
+      next_state: wait_for_slot
+      evidence:
+        file: validator/client/src/main/java/tech/pegasys/teku/validator/client/AbstractAttestationDutySchedulingStrategy.java
+        function: scheduleAttestationProduction
+        lines:
+        - 114
+        - 132
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: duty.addValidator
+  - id: wait_for_slot
+    label: Wait For Slot
+    category: time
+    transitions:
+    - guard: SystemClockIsAccurate
+      actions:
+      - WaitUntilAttestationSlotOffset
+      next_state: create_data
+      evidence:
+        file: validator/client/src/main/java/tech/pegasys/teku/validator/client/duties/SlotBasedScheduledDuties.java
+        function: getNextAttestationProductionDutyScheduledSlot
+        lines:
+        - 49
+        - 54
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: productionDuties.entrySet().stream()
+  - id: create_data
+    label: Create Attestation Data
+    category: validation
+    transitions:
+    - guard: NodeIsSyncing
+      actions: []
+      next_state: sync_error
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createAttestationData
+        lines:
+        - 404
+        - 476
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (isSyncActive()) { return NodeSyncingException.failedFuture();
+          }
+    - guard: AttestationIsFromFutureSlot
+      actions: []
+      next_state: future_error
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createAttestationData
+        lines:
+        - 404
+        - 476
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: if (slot.isGreaterThan(currentSlot)) {
+    - guard: SystemClockIsAccurate
+      actions:
+      - ComputeAttestationData
+      next_state: check_slashing
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createAttestationData
+        lines:
+        - 404
+        - 476
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: final UInt64 currentSlot = combinedChainDataClient.getCurrentSlot();
+  - id: sync_error
+    label: Sync Error
+    category: error
+    transitions: []
+  - id: future_error
+    label: Future Slot Error
+    category: error
+    transitions: []
+  - id: check_slashing
+    label: Slashing Database Verification
+    category: validator
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions:
+      - UpdateSlashingDatabase
+      - SignAttestation
+      next_state: pool_attestation
+      evidence:
+        file: validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/SlashingProtectionLogger.java
+        function: createOutdatedSigningRecordClassifier
+        lines:
+        - 153
+        - 164
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: signingRecord -> {
+  - id: pool_attestation
+    label: Pool Attestation
+    category: state
+    transitions:
+    - guard: AttestationDataIsEquivalentForAggregation
+      actions:
+      - QueueAttestationForAggregation
+      - SubscribeToSubnet
+      - BroadcastAttestation
+      next_state: completed
+      evidence:
+        file: ethereum/statetransition/src/main/java/tech/pegasys/teku/statetransition/attestation/AggregatingAttestationPoolV1.java
+        function: getOrCreateAttestationGroup
+        lines:
+        - 129
+        - 139
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: attestationGroupByDataHash.computeIfAbsent
+  - id: completed
+    label: Completed
+    category: terminal
+    transitions: []
+- id: block_generate
+  name: block_generate
+  description: Validator block generation and proposal workflow.
+  mode: state_machine
+  initial_state: block_generate.initial
+  states:
+  - id: block_generate.initial
+    label: Initial Block Production Request
+    category: block
+    transitions:
+    - guard: NodeIsSyncing
+      actions: []
+      next_state: block_generate.aborted
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createUnsignedBlockInternal
+        lines:
+        - 344
+        - 345
+        - 346
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "if (isSyncActive()) {\n      return NodeSyncingException.failedFuture();\n\
+          \    }"
+    - guard: BeaconNodeIsReachable
+      actions:
+      - UpdateForkchoiceState
+      next_state: block_generate.check_state
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createUnsignedBlockInternal
+        lines:
+        - 349
+        - 350
+        - 351
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "return forkChoiceTrigger\n        .prepareForBlockProduction(slot,\
+          \ blockProductionPerformance)\n        .thenCompose("
+  - id: block_generate.check_state
+    label: Check Block State
+    category: state
+    transitions:
+    - guard: StateIsCached
+      actions: []
+      next_state: block_generate.check_optimistic
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createBlock
+        lines:
+        - 380
+        - 381
+        - 382
+        - 383
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "if (maybeBlockSlotState.isEmpty()) {\n      return SafeFuture.completedFuture(Optional.empty());\n\
+          \    }\n    final BeaconState blockSlotState = maybeBlockSlotState.get();"
+  - id: block_generate.check_optimistic
+    label: Check Optimistic Parent
+    category: mode
+    transitions:
+    - guard: ParentBlockIsOptimistic
+      actions: []
+      next_state: block_generate.aborted
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: createBlock
+        lines:
+        - 386
+        - 387
+        - 388
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "if (combinedChainDataClient.isOptimisticBlock(parentRoot)) {\n \
+          \     LOG.warn(\n          \"Unable to produce block at slot {}"
+    - guard: ExecutionNodeIsSynced
+      actions:
+      - ProcessEmptySlot
+      - AssembleBeaconBlock
+      next_state: block_generate.assemble_block
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/BlockFactoryPhase0.java
+        function: createUnsignedBlock
+        lines:
+        - 70
+        - 71
+        - 72
+        - 73
+        - 74
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "final UInt64 slotBeforeBlock = proposalSlot.minus(UInt64.ONE);\n\
+          \n    final Bytes32 parentRoot = spec.getBlockRootAtSlot(blockSlotState,\
+          \ slotBeforeBlock);\n\n    return s"
+  - id: block_generate.aborted
+    label: Block Production Aborted
+    category: block
+    transitions: []
+  - id: block_generate.assemble_block
+    label: Block Assembled
+    category: block
+    transitions: []
+- id: aggregate
+  name: Attestation Aggregation
+  description: Handles the aggregation of attestations, signing of the AggregateAndProof,
+    and local processing/broadcasting to the beacon network.
+  mode: continuous
+  initial_state: aggregate.start
+  states:
+  - id: aggregate.start
+    label: Initialize Aggregation
+    category: validator
+    transitions:
+    - guard: NoAttestationsCollected
+      actions:
+      - SkipEmptyAggregate
+      next_state: aggregate.end
+      evidence:
+        file: ethereum/statetransition/src/main/java/tech/pegasys/teku/statetransition/attestation/MatchingDataAttestationGroup.java
+        function: stream
+        lines:
+        - 152
+        - 161
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: "if (noMatchingAttestations(committeeIndex, requiresCommitteeBits))\
+          \ {\n      return Stream.empty();\n    }"
+    - guard: AttestationDataIsEquivalentForAggregation
+      actions: []
+      next_state: aggregate.combine
+      evidence:
+        file: ethereum/statetransition/src/main/java/tech/pegasys/teku/statetransition/attestation/MatchingDataAttestationGroup.java
+        function: stream
+        lines:
+        - 138
+        - 143
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: "return StreamSupport.stream(spliterator(Optional.empty()), false)\n\
+          \        .map(\n            pooledAttestationBitsAndSignature ->\n     \
+          \           new PooledAttestationWithData(attestationData, pooledAttestationBitsAndSignature));"
+  - id: aggregate.combine
+    label: Combine Signatures
+    category: validator
+    transitions:
+    - guard: SelectedAsAggregator
+      actions: []
+      next_state: aggregate.sign
+      evidence:
+        file: infrastructure/bls/src/main/java/tech/pegasys/teku/bls/BLS.java
+        function: aggregate
+        lines:
+        - 117
+        - 126
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: "public static BLSSignature aggregate(final List<BLSSignature> signatures)\
+          \ throws BlsException {\n    try {\n      checkArgument(signatures.size()\
+          \ > 0, \"Aggregating zero signatures is invalid.\");\n      return new BLSSignature(\n\
+          \          getBlsImpl()\n              .aggregateSignatures(signatures.stream().map(BLSSignature::getSignature).toList()));"
+  - id: aggregate.sign
+    label: Sign Aggregate
+    category: validator
+    transitions:
+    - guard: AggregateSignatureIsValid
+      actions:
+      - SignAggregateAndProof
+      next_state: aggregate.publish
+      evidence:
+        file: validator/client/src/main/java/tech/pegasys/teku/validator/client/duties/attestations/AggregationDuty.java
+        function: createSignedAggregateAndProof
+        lines:
+        - 153
+        - 177
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: "aggregator\n                    .validator()\n                 \
+          \   .getSigner()\n                    .signAggregateAndProof(aggregateAndProof,\
+          \ forkInfo)"
+  - id: aggregate.publish
+    label: Publish Aggregate
+    category: network
+    transitions:
+    - guard: BeaconNodeIsReachable
+      actions:
+      - BroadcastAggregateAndProof
+      next_state: aggregate.process
+      evidence:
+        file: validator/remote/src/main/java/tech/pegasys/teku/validator/remote/typedef/OkHttpValidatorTypeDefClient.java
+        function: sendAggregateAndProofs
+        lines:
+        - 276
+        - 282
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: "public List<SubmitDataError> sendAggregateAndProofs(\n      final\
+          \ List<SignedAggregateAndProof> aggregateAndProofs) {\n    final SendAggregateAndProofsRequest\
+          \ sendAggregateAndProofsRequest =\n        new SendAggregateAndProofsRequest(\n\
+          \            getBaseEndpoint(), getOkHttpClient(), attestationsV2ApisEnabled,\
+          \ spec);\n    return sendAggregateAndProofsRequest.submit(aggregateAndProofs);"
+  - id: aggregate.process
+    label: Locally Process Aggregate
+    category: state
+    transitions:
+    - guard: SignatureIsValid
+      actions:
+      - ProcessAttestation
+      next_state: aggregate.end
+      evidence:
+        file: beacon/validator/src/main/java/tech/pegasys/teku/validator/coordinator/ValidatorApiHandler.java
+        function: processAggregateAndProof
+        lines:
+        - 643
+        - 657
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: "return attestationManager\n        .addAggregate(\n            ValidatableAttestation.aggregateFromValidator(spec,\
+          \ aggregateAndProof),\n            Optional.empty())"
+  - id: aggregate.end
+    label: Terminal State
+    category: state
+    transitions: []
+- id: execute_layer_relation
+  name: execute_layer_relation
+  description: State machine mapping CL-EL Engine API payload evaluation and fork-choice
+    updates.
+  mode: real-time
+  initial_state: execute_layer_relation.idle
+  states:
+  - id: execute_layer_relation.idle
+    label: Idle
+    category: exec
+    transitions:
+    - guard: ExecutionPayloadIsAvailable
+      actions:
+      - SendNewPayload
+      next_state: execute_layer_relation.payload_processing
+      evidence:
+        file: ethereum/executionlayer/src/main/java/tech/pegasys/teku/ethereum/executionlayer/ExecutionClientHandlerImpl.java
+        function: engineNewPayload
+        lines:
+        - 108
+        - 125
+        is_production: true
+        line_verified: true
+        test_reason: Engine API implementation for sending new payload.
+        excerpt: return engineMethodsResolver.getMethod(EngineApiMethod.ENGINE_NEW_PAYLOAD,
+          () -> spec.atSlot(slot).getMilestone(), PayloadStatus.class).execute(paramsBuilder.build());
+    - guard: FinalizedCheckpointChanged
+      actions:
+      - UpdateForkchoiceState
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: ethereum/executionlayer/src/main/java/tech/pegasys/teku/ethereum/executionlayer/ExecutionClientHandlerImpl.java
+        function: engineForkChoiceUpdated
+        lines:
+        - 70
+        - 92
+        is_production: true
+        line_verified: true
+        test_reason: Engine API implementation for sending forkchoice updates.
+        excerpt: engineMethodsResolver.getMethod(EngineApiMethod.ENGINE_FORK_CHOICE_UPDATED
+    - guard: ProposerIsExpected
+      actions:
+      - TriggerPayloadBuild
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: ethereum/statetransition/src/main/java/tech/pegasys/teku/statetransition/forkchoice/ForkChoiceUpdateData.java
+        function: logSendingForkChoiceUpdated
+        lines:
+        - 209
+        - 220
+        is_production: true
+        line_verified: true
+        test_reason: Triggers block production when proposer attributes are present.
+        excerpt: 'Calling local execution layer to start block production (block slot:
+          {})'
+  - id: execute_layer_relation.payload_processing
+    label: Payload Processing
+    category: exec
+    transitions:
+    - guard: ExecutionEngineDisconnected
+      actions:
+      - HandlePayloadTimeout
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: storage/src/main/java/tech/pegasys/teku/storage/protoarray/ForkChoiceStrategy.java
+        function: onExecutionPayloadResult
+        lines:
+        - 552
+        - 587
+        is_production: true
+        line_verified: true
+        test_reason: Handles execution execution layer connection failures.
+        excerpt: if (result.hasFailedExecution()) { LOG.warn("Unable to execute Payload
+          for block root {}, Execution Engine is offline"
+    - guard: PayloadStatusIsAccepted
+      actions:
+      - UpdateOptimisticSyncState
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: storage/src/main/java/tech/pegasys/teku/storage/protoarray/ForkChoiceStrategy.java
+        function: onExecutionPayloadResult
+        lines:
+        - 552
+        - 587
+        is_production: true
+        line_verified: true
+        test_reason: Transitions optimistic node state upon getting a non-validated
+          status response.
+        excerpt: if (status.isNotValidated()) { return; }
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - UpdateOptimisticSyncState
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: storage/src/main/java/tech/pegasys/teku/storage/protoarray/ForkChoiceStrategy.java
+        function: onExecutionPayloadResult
+        lines:
+        - 552
+        - 587
+        is_production: true
+        line_verified: true
+        test_reason: Transitions optimistic node state upon syncing response.
+        excerpt: if (status.isNotValidated()) { return; }
+    - guard: PayloadStatusIsValid
+      actions:
+      - ClearOptimisticFlag
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: storage/src/main/java/tech/pegasys/teku/storage/protoarray/ForkChoiceStrategy.java
+        function: onExecutionPayloadResult
+        lines:
+        - 552
+        - 587
+        is_production: true
+        line_verified: true
+        test_reason: Marks node valid resulting in clearing of optimistic status.
+        excerpt: if (status.isValid()) { protoArray.markNodeValid(blockRoot); }
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlockAndDescendants
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: storage/src/main/java/tech/pegasys/teku/storage/protoarray/ForkChoiceStrategy.java
+        function: onExecutionPayloadResult
+        lines:
+        - 552
+        - 587
+        is_production: true
+        line_verified: true
+        test_reason: Triggers block branch invalidation and rollback across forkchoice
+          context.
+        excerpt: else if (status.isInvalid()) { ... LOG.warn("Payload for block root
+          {} marked as invalid by Execution Client"
+generated_at: '2026-05-11T10:51:58.750628+00:00'
+guards:
+- name: SyncIsStalled
+  category: network
+  description: Checks if the node has made no progress for a certain number of slots
+    during range sync.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: NewHeadIsOnDifferentFork
+  category: fork
+  description: Detects if the newly calculated chain head does not descend from the
+    previous head, indicating a reorg.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BlockIsFromFutureSlot
+  category: time
+  description: Checks if an incoming block's slot is ahead of the node's current wall-clock
+    slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: WeakSubjectivityCheckFailed
+  category: validation
+  description: Evaluates whether a fetched checkpoint violates the weak subjectivity
+    period constraints, protecting against long-range attacks.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AttestationIsNotSlashable
+  category: validator
+  description: Verifies against the slashing protection database that signing the
+    current attestation will not result in a slashable offense.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SelectedAsAggregator
+  category: validator
+  description: Determines if the local validator has been cryptographically selected
+    to aggregate attestations for the current slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PayloadStatusIsSyncing
+  category: exec
+  description: Checks if the Execution Layer returned a SYNCING status for a submitted
+    payload.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ExecutionEngineDisconnected
+  category: exec
+  description: Determines if the Execution Layer endpoint is unreachable or timing
+    out.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BeaconNodeIsReachable
+  category: validator
+  description: Checks if the configured beacon node endpoint is actively responding
+    before the validator client attempts to fetch duties.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PayloadStatusIsAccepted
+  category: exec
+  description: Evaluates if the Execution Layer returned an ACCEPTED status, indicating
+    the payload is valid but its ancestors are not yet fully resolved.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsTimelyBlock
+  category: fork
+  description: Determines if an incoming block was received within the proposer boost
+    window to apply a fork choice weight boost.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: FinalizedCheckpointChanged
+  category: state
+  description: Triggers an update when the node detects a change in the finalized
+    checkpoint during sync or block processing.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: CheckpointIsWithinWSPeriod
+  category: validation
+  description: Verifies that the provided checkpoint sync anchor falls within the
+    valid weak subjectivity period.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AttestationDataIsEquivalentForAggregation
+  category: validation
+  description: Checks if two incoming attestations share the exact same data and are
+    eligible to be aggregated together.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ParentBlockIsUnknown
+  category: block
+  description: Detects if the parent of an incoming block is missing from the local
+    fork choice tree, indicating an orphaned block.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BlockIsAlreadyKnown
+  category: block
+  description: Checks if an incoming block already exists in the node's local database
+    or fork choice tree to prevent redundant processing.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BackfillIsComplete
+  category: state
+  description: Evaluates whether the historical sync process has successfully downloaded
+    all blocks back to genesis.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SignatureIsValid
+  category: validation
+  description: Evaluates whether the cryptographic BLS signature attached to an incoming
+    block or attestation is valid.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AttestationIsFromFutureSlot
+  category: time
+  description: Checks if an incoming attestation's slot is ahead of the current wall-clock
+    time slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: NodeIsSyncing
+  category: mode
+  description: Verifies that the beacon node is currently syncing and prevents validators
+    from attesting or proposing to avoid submitting invalid data.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PayloadStatusIsInvalid
+  category: exec
+  description: Evaluates if the Execution Layer explicitly rejected the execution
+    payload as INVALID.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: NoAttestationsCollected
+  category: validator
+  description: Detects if the aggregator validator has gathered zero matching attestations
+    during its wait time for a specific slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AttesterDutyIsUnknown
+  category: validator
+  description: Determines if the validator client currently lacks the attestation
+    duties for the active epoch and needs to fetch them.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ProposerIsExpected
+  category: validation
+  description: Verifies that the block's proposer index matches the expected proposer
+    for the given slot according to the epoch shuffling.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: MinSyncPeersConnected
+  category: network
+  description: Verifies that the beacon node has established connections with a minimum
+    required number of peers before initiating bulk block sync.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SyncTargetIsHigherThanLocal
+  category: network
+  description: Evaluates if a candidate sync target peer has a chain head with a higher
+    slot than the node's current local head.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ExecutionPayloadIsAvailable
+  category: exec
+  description: Checks if the execution payload corresponding to the beacon block is
+    locally available before finalizing import.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: CheckpointStateMatchesBlock
+  category: state
+  description: Verifies that the block root recorded in the fetched weak subjectivity
+    checkpoint state correctly matches the expected finalized block root.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AggregateSignatureIsValid
+  category: validation
+  description: Validates the combined BLS aggregate signature of multiple attestations
+    against the aggregated public keys of the participating validators.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PayloadStatusIsValid
+  category: exec
+  description: Evaluates if the Execution Layer explicitly confirmed the execution
+    payload and its ancestors as VALID.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ParentBlockIsOptimistic
+  category: mode
+  description: Determines if the parent block of the currently processing block is
+    optimistic, which implies the child block must also be processed optimistically.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BlockSignatureIsValid
+  category: validation
+  description: Cryptographically verifies the BLS signature of a beacon block against
+    the proposer's public key.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SystemClockIsAccurate
+  category: time
+  description: Verifies that the local system clock is synchronized with an external
+    NTP server to prevent proposing blocks or attestations with skewed timestamps.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PeerReturnedEmptyBatch
+  category: network
+  description: Detects if a sync peer returns an empty block batch during a range
+    sync request when blocks were expected.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BlockFailsStateTransition
+  category: state
+  description: Evaluates if applying an incoming block to the pre-state results in
+    an error during the state transition algorithm.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: GossipTopicIsSupported
+  category: network
+  description: Evaluates whether an incoming P2P gossip message belongs to a topic
+    that is recognized and supported by the node's currently active fork configuration.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: StateIsCached
+  category: state
+  description: Verifies if the requested beacon state currently resides in the in-memory
+    cache to bypass an expensive database lookup and state recomputation.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ExecutionNodeIsSynced
+  category: exec
+  description: Verifies that the connected Execution Engine has completed its internal
+    synchronization process and is fully ready to validate or assemble execution payloads.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SyncBatchIsContinuous
+  category: network
+  description: Validates that a downloaded batch of historical blocks forms a continuous
+    chain without missing parent hashes.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BlockIsFromPastSlot
+  category: time
+  description: Evaluates if an incoming block's slot is earlier than the current wall-clock
+    slot and falls outside the propagation window.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: GossipTopicIsSubscribed
+  category: network
+  description: Verifies that the node is actively subscribed to the gossip topic of
+    an incoming message before processing it.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+actions:
+- name: SelectAlternatePeer
+  category: peer
+  description: Disconnects from a stalled or unresponsive peer and selects a new peer
+    to resume range sync.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: EmitChainReorgEvent
+  category: fork
+  description: Triggers an event notification that the chain head has reorganized,
+    updating relevant components.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: QueueFutureBlock
+  category: block
+  description: Places a block with a valid future slot into a specific queue to be
+    processed once its slot arrives.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: InitializeForkChoiceFromAnchor
+  category: state
+  description: Sets the fork choice store's justified and finalized checkpoints to
+    the anchored checkpoint sync state.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SubscribeToSubnet
+  category: network
+  description: Actively joins the specific gossip subnet required to publish or listen
+    for attestations.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: InvalidateBlockAndDescendants
+  category: fork
+  description: Marks a block and all its descendants as invalid in the fork choice
+    tree following an INVALID execution payload.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: DecreasePeerScore
+  category: peer
+  description: Penalizes a peer's reputation score for sending invalid blocks or attestations.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ReorganizeChain
+  category: fork
+  description: Updates the local fork choice view and internal state to follow a heavier
+    branch when a reorg condition is fully validated.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: InitializeAnchorState
+  category: state
+  description: Writes the trusted finalized checkpoint state to the database to serve
+    as the new state root genesis for checkpoint sync.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SkipEmptyAggregate
+  category: validator
+  description: Aborts the aggregation process and skips broadcasting if the aggregator
+    validator collected zero matching attestations during the slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ResetSyncChain
+  category: network
+  description: Clears the current range sync progress and restarts the sync chain
+    due to stall or irrecoverable error.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: FetchMissingParent
+  category: network
+  description: Initiates a network request to fetch the missing parent block of an
+    orphaned block.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SendNewPayload
+  category: exec
+  description: Submits an execution payload to the execution engine via the Engine
+    API.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: UpdateForkchoiceState
+  category: exec
+  description: Sends an engine_forkchoiceUpdated request to the execution layer to
+    notify it of the latest head, safe, and finalized block hashes.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: RejectDuplicateBlock
+  category: block
+  description: Halts processing and silently drops an incoming block that has already
+    been seen or processed by the node.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: StartHistoricalSync
+  category: network
+  description: Initiates a background process to backfill historical blocks from the
+    weak subjectivity checkpoint back to genesis.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BroadcastAttestation
+  category: network
+  description: Publishes a newly signed or unaggregated attestation to the corresponding
+    P2P gossip subnet.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: TriggerPayloadBuild
+  category: exec
+  description: Passes payload attributes along with a forkchoice update to instruct
+    the Execution Layer to begin assembling a new execution payload.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: BroadcastAggregateAndProof
+  category: network
+  description: Broadcasts the finalized, combined aggregate and proof message to the
+    global aggregation gossip network.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: UpdateSlashingDatabase
+  category: validator
+  description: Persists a newly generated block or attestation signing record into
+    the local slashing database to prevent future equivocations.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ApplyStateTransition
+  category: state
+  description: Processes a valid beacon block by applying it to the pre-state to compute
+    the post-block beacon state.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: FetchCheckpointState
+  category: state
+  description: Retrieves the finalized beacon state from a trusted remote endpoint
+    to bootstrap checkpoint sync.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: UpdateHead
+  category: fork
+  description: Updates the canonical chain head in the node's fork choice store after
+    successfully importing a new heavier block.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: DiscoverPeers
+  category: network
+  description: Initiates the Discovery v5 protocol to actively search for and connect
+    to new viable Ethereum network peers.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ProcessAttestation
+  category: state
+  description: Applies a validated attestation to the beacon state during the block
+    state transition process.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: HandlePayloadTimeout
+  category: exec
+  description: Initiates a fallback sequence to local block building or skips the
+    current slot when the execution layer exceeds the Engine API timeout limit.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ScheduleAttestationDuties
+  category: validator
+  description: Calculates and schedules the validator's attestation duties for the
+    upcoming epoch.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: AssembleBeaconBlock
+  category: block
+  description: Assembles the full beacon block by gathering attestations, deposits,
+    slashings, and the execution payload.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: UpdateSyncProgress
+  category: network
+  description: Updates the internal state or metric trackers to reflect the latest
+    slot reached during range sync.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SignAttestation
+  category: validator
+  description: Cryptographically signs the constructed attestation data using the
+    validator's private BLS key before it is broadcast to the subnet.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SignAggregateAndProof
+  category: validator
+  description: Signs the AggregateAndProof message with the aggregator's private BLS
+    key to authenticate the bundling of multiple attestations.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: WaitUntilAttestationSlotOffset
+  category: time
+  description: Pauses the validator's execution loop until exactly one-third into
+    the current slot duration to ensure timely attestation generation.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: LogSyncProgress
+  category: network
+  description: Periodically outputs the node's block synchronization advancement,
+    current slot height, and estimated time to completion to the application logs.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ApplyProposerBoost
+  category: fork
+  description: Temporarily increases the fork choice weight of a newly imported block
+    if it arrives timely from the expected proposer.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ComputeAttestationData
+  category: validator
+  description: Computes the source, target, and head parameters from the local state
+    to form the base attestation data for a given slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: UpdateOptimisticSyncState
+  category: exec
+  description: Updates the internal flags and metrics indicating whether the node
+    is currently running in an optimistic sync state based on execution layer responses.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ClearFailedCheckpointFetch
+  category: state
+  description: Resets the checkpoint sync initialization state and clears partial
+    downloads if the initial fetch process fails repeatedly.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: FetchBlobsByRange
+  category: network
+  description: Sends a bulk RPC request to a peer to fetch a sequential range of blob
+    sidecars to support full historical synchronization.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ProcessSyncBatch
+  category: network
+  description: Validates and applies a sequentially downloaded batch of historical
+    blocks from peers during range sync to advance the chain state iteratively.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: DropInvalidBlock
+  category: block
+  description: Discards a beacon block from internal memory and propagation queues
+    after it fails consensus rules or state transition validation.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: QueueAttestationForAggregation
+  category: validation
+  description: Places an incoming unaggregated attestation into the operations pool
+    to wait for the aggregation phase.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ProcessEmptySlot
+  category: state
+  description: Advances the beacon state to the next slot without applying any block
+    operations when a scheduled block is missed.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ClearOptimisticFlag
+  category: mode
+  description: Removes the optimistic sync flag from the local node state once the
+    execution client has fully verified the chain head.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null

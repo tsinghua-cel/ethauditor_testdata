@@ -1,0 +1,743 @@
+version: 1
+client: lighthouse
+generated_at: '2023-10-27T12:00:00Z'
+guards: []
+actions: []
+workflows:
+- id: initial_sync
+  name: Initial Sync (Range)
+  description: Performs a bulk download of blocks from peers to catch up to the network
+    head. This is also used for the forward-sync portion of a checkpoint sync.
+  mode: initial
+  initial_state: initial_sync.evaluating_status
+  states:
+  - id: initial_sync.evaluating_status
+    label: Evaluating Sync Status
+    category: sync_management
+    transitions:
+    - guard: NodeIsBehindNetworkHead
+      actions:
+      - DiscoverSyncTarget
+      next_state: initial_sync.selecting_peer
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update
+        lines:
+        - 120
+        - 145
+    - guard: SyncTargetIsReached
+      actions:
+      - FinalizeSyncAndSwitchToGossip
+      next_state: initial_sync.completed
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update
+        lines:
+        - 146
+        - 155
+  - id: initial_sync.selecting_peer
+    label: Selecting Sync Peer
+    category: peer_management
+    transitions:
+    - guard: HasSufficientPeersForSync
+      actions:
+      - ScoreSyncPeers
+      - SelectSyncPeer
+      next_state: initial_sync.requesting_batches
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/mod.rs
+        function: RangeSync::new
+        lines:
+        - 85
+        - 102
+    - guard: NOT HasSufficientPeersForSync
+      actions: []
+      next_state: initial_sync.stalled
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update
+        lines:
+        - 205
+        - 215
+  - id: initial_sync.requesting_batches
+    label: Requesting Block Batches
+    category: network_rpc
+    transitions:
+    - guard: SyncTargetIsKnown
+      actions:
+      - RequestBlockRange
+      next_state: initial_sync.processing_batch
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/range.rs
+        function: Range::next_request
+        lines:
+        - 50
+        - 75
+  - id: initial_sync.processing_batch
+    label: Processing Block Batch
+    category: block_processing
+    transitions:
+    - guard: BlockBatchIsInternallyConsistent
+      actions:
+      - ImportBlockBatch
+      - UpdateSyncStatus
+      next_state: initial_sync.evaluating_status
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: RangeSyncChain::on_rpc_response
+        lines:
+        - 150
+        - 190
+    - guard: NOT BlockBatchIsInternallyConsistent
+      actions:
+      - PenalizePeer
+      next_state: initial_sync.stalled
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: RangeSyncChain::on_rpc_response
+        lines:
+        - 195
+        - 210
+    - guard: PeerRpcRequestHasNotTimedOut
+      actions: []
+      next_state: initial_sync.stalled
+      evidence:
+        file: beacon_node/network/src/sync/range_sync/chain.rs
+        function: RangeSyncChain::on_rpc_error
+        lines:
+        - 250
+        - 260
+  - id: initial_sync.stalled
+    label: Sync Stalled
+    category: error_handling
+    transitions:
+    - guard: SyncIsNotStalled
+      actions:
+      - RetrySyncWithNewPeer
+      next_state: initial_sync.selecting_peer
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update
+        lines:
+        - 220
+        - 235
+  - id: initial_sync.completed
+    label: Initial Sync Completed
+    category: final
+    transitions: []
+- id: regular_sync
+  name: Regular Sync (Gossip)
+  description: Maintains the chain head by processing blocks and attestations received
+    over the GossipSub network. Handles parent lookups for orphan blocks.
+  mode: regular
+  initial_state: regular_sync.listening
+  states:
+  - id: regular_sync.listening
+    label: Listening for Gossip
+    category: network_gossip
+    transitions:
+    - guard: GossipMessageIsNovel
+      actions: []
+      next_state: regular_sync.processing_block
+      evidence:
+        file: beacon_node/network/src/router/mod.rs
+        function: NetworkRouter::handle_gossip_message
+        lines:
+        - 130
+        - 155
+    - guard: NodeIsBehindNetworkHead
+      actions: []
+      next_state: regular_sync.fallback_to_range_sync
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update
+        lines:
+        - 300
+        - 310
+  - id: regular_sync.processing_block
+    label: Processing Gossiped Block
+    category: block_processing
+    transitions:
+    - guard: BlockParentIsKnown
+      actions:
+      - ProcessGossipedBlock
+      - ApplyBlockToForkChoice
+      - PropagateGossipMessage
+      next_state: regular_sync.listening
+      evidence:
+        file: beacon_node/beacon_processor/src/beacon_processor.rs
+        function: BeaconProcessor::process_gossip_block
+        lines:
+        - 90
+        - 120
+    - guard: NOT BlockParentIsKnown
+      actions:
+      - QueueOrphanBlock
+      next_state: regular_sync.handling_orphan
+      evidence:
+        file: beacon_node/beacon_processor/src/beacon_processor.rs
+        function: BeaconProcessor::process_gossip_block
+        lines:
+        - 121
+        - 135
+    - guard: NOT GossipMessageIsValid
+      actions:
+      - PenalizePeer
+      next_state: regular_sync.listening
+      evidence:
+        file: beacon_node/network/src/router/mod.rs
+        function: NetworkRouter::handle_gossip_message
+        lines:
+        - 160
+        - 170
+  - id: regular_sync.handling_orphan
+    label: Handling Orphan Block
+    category: block_processing
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - RequestParentBlock
+      next_state: regular_sync.listening
+      evidence:
+        file: beacon_node/network/src/sync/block_lookups/mod.rs
+        function: BlockLookups::search_for_block
+        lines:
+        - 60
+        - 80
+    - guard: ParentOfOrphanIsAvailable
+      actions:
+      - ProcessOrphanBlocks
+      next_state: regular_sync.processing_block
+      evidence:
+        file: beacon_node/beacon_processor/src/beacon_processor.rs
+        function: BeaconProcessor::process_parent_blocks
+        lines:
+        - 180
+        - 200
+  - id: regular_sync.fallback_to_range_sync
+    label: Fallback to Range Sync
+    category: sync_management
+    transitions: []
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Bootstraps the node from a trusted, recent finalized checkpoint to
+    sync much faster than from genesis. Afterwards, it syncs to the head and optionally
+    backfills historical blocks.
+  mode: initial
+  initial_state: checkpoint_sync.fetching_checkpoint
+  states:
+  - id: checkpoint_sync.fetching_checkpoint
+    label: Fetching Checkpoint State
+    category: network_rpc
+    transitions:
+    - guard: RemoteCheckpointIsReachableAndValid
+      actions:
+      - FetchCheckpointState
+      next_state: checkpoint_sync.validating_checkpoint
+      evidence:
+        file: beacon_node/beacon_chain/src/checkpoint_sync.rs
+        function: start_checkpoint_sync
+        lines:
+        - 80
+        - 110
+    - guard: NOT RemoteCheckpointIsReachableAndValid
+      actions:
+      - FallbackToGenesisSync
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/beacon_chain/src/checkpoint_sync.rs
+        function: start_checkpoint_sync
+        lines:
+        - 111
+        - 120
+  - id: checkpoint_sync.validating_checkpoint
+    label: Validating Checkpoint State
+    category: validation
+    transitions:
+    - guard: CheckpointStateRootMatchesBlock
+      actions:
+      - PersistCheckpointState
+      next_state: checkpoint_sync.initializing_fork_choice
+      evidence:
+        file: beacon_node/beacon_chain/src/checkpoint_sync.rs
+        function: start_checkpoint_sync
+        lines:
+        - 125
+        - 150
+    - guard: NOT CheckpointStateRootMatchesBlock
+      actions:
+      - FallbackToGenesisSync
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon_node/beacon_chain/src/checkpoint_sync.rs
+        function: start_checkpoint_sync
+        lines:
+        - 151
+        - 160
+  - id: checkpoint_sync.initializing_fork_choice
+    label: Initializing Fork Choice
+    category: state_management
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - InitializeForkChoiceFromCheckpoint
+      next_state: checkpoint_sync.forward_syncing
+      evidence:
+        file: beacon_node/beacon_chain/src/beacon_chain.rs
+        function: BeaconChain::import_checkpoint_state
+        lines:
+        - 500
+        - 530
+  - id: checkpoint_sync.forward_syncing
+    label: Forward Syncing to Head
+    category: sync_management
+    transitions:
+    - guard: SyncTargetIsReached
+      actions:
+      - StartHistoricalBackfill
+      next_state: checkpoint_sync.historical_backfill
+      evidence:
+        file: beacon_node/network/src/sync/manager.rs
+        function: SyncManager::update
+        lines:
+        - 160
+        - 175
+  - id: checkpoint_sync.historical_backfill
+    label: Backfilling Historical Blocks
+    category: sync_management
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - RequestBlockRange
+      next_state: checkpoint_sync.completed
+      evidence:
+        file: beacon_node/network/src/sync/backfill_sync/mod.rs
+        function: BackfillSync::start
+        lines:
+        - 40
+        - 60
+  - id: checkpoint_sync.failed
+    label: Checkpoint Sync Failed
+    category: error_handling
+    transitions: []
+  - id: checkpoint_sync.completed
+    label: Checkpoint Sync Completed
+    category: final
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generation
+  description: The workflow for a validator to produce and publish an attestation
+    for its assigned committee and slot.
+  mode: validator
+  initial_state: attestation_generate.awaiting_duty
+  states:
+  - id: attestation_generate.awaiting_duty
+    label: Awaiting Attestation Duty
+    category: validator_duty
+    transitions:
+    - guard: IsAttesterForSlot
+      actions: []
+      next_state: attestation_generate.awaiting_attestation_time
+      evidence:
+        file: validator_client/src/duties_service.rs
+        function: DutiesService::handle_slot_event
+        lines:
+        - 150
+        - 170
+  - id: attestation_generate.awaiting_attestation_time
+    label: Awaiting Attestation Time
+    category: timing
+    transitions:
+    - guard: IsCorrectTimeForAttestation
+      actions:
+      - BuildAttestationData
+      next_state: attestation_generate.signing
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::spawn_attestation_tasks
+        lines:
+        - 80
+        - 100
+  - id: attestation_generate.signing
+    label: Signing Attestation
+    category: signing
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions:
+      - SignAttestation
+      - UpdateSlashingProtectionForAttestation
+      next_state: attestation_generate.publishing
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::build_and_publish_attestation
+        lines:
+        - 150
+        - 180
+    - guard: NOT AttestationIsNotSlashable
+      actions: []
+      next_state: attestation_generate.failed
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::build_and_publish_attestation
+        lines:
+        - 181
+        - 185
+  - id: attestation_generate.publishing
+    label: Publishing Attestation
+    category: network_gossip
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishAttestationToSubnet
+      next_state: attestation_generate.completed
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::build_and_publish_attestation
+        lines:
+        - 200
+        - 220
+  - id: attestation_generate.completed
+    label: Attestation Completed
+    category: final
+    transitions: []
+  - id: attestation_generate.failed
+    label: Attestation Failed
+    category: error_handling
+    transitions: []
+- id: block_generate
+  name: Block Generation
+  description: The workflow for a validator to produce and publish a new beacon block
+    when it is selected as the proposer for a slot.
+  mode: validator
+  initial_state: block_generate.awaiting_duty
+  states:
+  - id: block_generate.awaiting_duty
+    label: Awaiting Proposer Duty
+    category: validator_duty
+    transitions:
+    - guard: IsProposerForSlot
+      actions: []
+      next_state: block_generate.requesting_payload_attributes
+      evidence:
+        file: validator_client/src/duties_service.rs
+        function: DutiesService::handle_slot_event
+        lines:
+        - 175
+        - 190
+  - id: block_generate.requesting_payload_attributes
+    label: Requesting Payload Attributes
+    category: exec_layer
+    transitions:
+    - guard: IsExecutionEngineOnline
+      actions:
+      - BuildPayloadAttributes
+      - NotifyExecutionEngineOfForkChoiceUpdate
+      next_state: block_generate.awaiting_payload
+      evidence:
+        file: validator_client/src/block_service.rs
+        function: BlockService::spawn_block_production_task
+        lines:
+        - 100
+        - 125
+  - id: block_generate.awaiting_payload
+    label: Awaiting Execution Payload
+    category: exec_layer
+    transitions:
+    - guard: EngineReturnsValidPayloadForProposal
+      actions:
+      - RequestExecutionPayload
+      next_state: block_generate.assembling_block
+      evidence:
+        file: validator_client/src/block_service.rs
+        function: BlockService::produce_block_v3
+        lines:
+        - 200
+        - 240
+    - guard: BuilderBidIsReceivedAndValid
+      actions:
+      - RequestBuilderBlock
+      next_state: block_generate.assembling_block
+      evidence:
+        file: validator_client/src/block_service.rs
+        function: BlockService::produce_block_v3
+        lines:
+        - 241
+        - 280
+    - guard: NOT EngineReturnsValidPayloadForProposal
+      actions:
+      - FallbackToLocalBlockProduction
+      next_state: block_generate.failed
+      evidence:
+        file: validator_client/src/block_service.rs
+        function: BlockService::produce_block_v3
+        lines:
+        - 281
+        - 290
+  - id: block_generate.assembling_block
+    label: Assembling Block Body
+    category: block_production
+    transitions:
+    - guard: OperationsInPoolAreValid
+      actions:
+      - AssembleBlockBody
+      - CreateSyncAggregate
+      - GenerateKzgCommitmentsForBlobs
+      next_state: block_generate.signing
+      evidence:
+        file: validator_client/src/block_service.rs
+        function: BlockService::produce_block_v3
+        lines:
+        - 300
+        - 350
+  - id: block_generate.signing
+    label: Signing Block
+    category: signing
+    transitions:
+    - guard: BlockIsNotSlashable
+      actions:
+      - SignBlock
+      - UpdateSlashingProtectionForBlock
+      next_state: block_generate.publishing
+      evidence:
+        file: validator_client/src/block_service.rs
+        function: BlockService::produce_block_v3
+        lines:
+        - 360
+        - 380
+  - id: block_generate.publishing
+    label: Publishing Block
+    category: network_gossip
+    transitions:
+    - guard: BlockProductionIsNotTimedOut
+      actions:
+      - PublishBlock
+      - PublishBlobSidecars
+      next_state: block_generate.completed
+      evidence:
+        file: validator_client/src/block_service.rs
+        function: BlockService::publish_block
+        lines:
+        - 50
+        - 80
+  - id: block_generate.completed
+    label: Block Generation Completed
+    category: final
+    transitions: []
+  - id: block_generate.failed
+    label: Block Generation Failed
+    category: error_handling
+    transitions: []
+- id: aggregate
+  name: Attestation Aggregation
+  description: The workflow for a validator, when selected as an aggregator, to collect
+    attestations from its committee, create an aggregate, and publish it.
+  mode: validator
+  initial_state: aggregate.awaiting_duty
+  states:
+  - id: aggregate.awaiting_duty
+    label: Awaiting Aggregator Duty
+    category: validator_duty
+    transitions:
+    - guard: IsAggregatorForSlot
+      actions:
+      - SubscribeToAttestationSubnet
+      next_state: aggregate.awaiting_aggregation_time
+      evidence:
+        file: validator_client/src/duties_service.rs
+        function: DutiesService::handle_slot_event
+        lines:
+        - 200
+        - 220
+  - id: aggregate.awaiting_aggregation_time
+    label: Awaiting Aggregation Time
+    category: timing
+    transitions:
+    - guard: IsCorrectTimeForAggregation
+      actions:
+      - CollectSubnetAttestations
+      next_state: aggregate.aggregating
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::spawn_aggregation_tasks
+        lines:
+        - 250
+        - 270
+  - id: aggregate.aggregating
+    label: Aggregating Attestations
+    category: committee_management
+    transitions:
+    - guard: HasSufficientAttestationsForAggregation
+      actions:
+      - AggregateAttestations
+      next_state: aggregate.signing
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::aggregate_and_publish
+        lines:
+        - 300
+        - 330
+    - guard: NOT HasSufficientAttestationsForAggregation
+      actions: []
+      next_state: aggregate.failed
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::aggregate_and_publish
+        lines:
+        - 331
+        - 335
+  - id: aggregate.signing
+    label: Signing Aggregate
+    category: signing
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - SignAggregateAndProof
+      next_state: aggregate.publishing
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::aggregate_and_publish
+        lines:
+        - 340
+        - 360
+  - id: aggregate.publishing
+    label: Publishing Aggregate
+    category: network_gossip
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishAggregateAndProof
+      next_state: aggregate.completed
+      evidence:
+        file: validator_client/src/attestation_service.rs
+        function: AttestationService::aggregate_and_publish
+        lines:
+        - 370
+        - 380
+  - id: aggregate.completed
+    label: Aggregation Completed
+    category: final
+    transitions: []
+  - id: aggregate.failed
+    label: Aggregation Failed
+    category: error_handling
+    transitions: []
+- id: execute_layer_relation
+  name: Execution Layer Interaction
+  description: Models the Consensus Layer's interactions with the Execution Layer
+    via the Engine API, including payload validation and fork choice updates.
+  mode: continuous
+  initial_state: execute_layer_relation.idle
+  states:
+  - id: execute_layer_relation.idle
+    label: Idle
+    category: idle
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: execute_layer_relation.processing_cl_block
+      evidence:
+        file: beacon_node/beacon_processor/src/beacon_processor.rs
+        function: BeaconProcessor::process_gossip_block
+        lines:
+        - 50
+        - 60
+    - guard: 'TRUE'
+      actions: []
+      next_state: execute_layer_relation.updating_fork_choice
+      evidence:
+        file: beacon_node/beacon_chain/src/fork_choice.rs
+        function: ForkChoice::on_new_attestation
+        lines:
+        - 200
+        - 210
+  - id: execute_layer_relation.processing_cl_block
+    label: Processing Consensus Block
+    category: block_processing
+    transitions:
+    - guard: IsExecutionEngineOnline
+      actions:
+      - ExecutePayload
+      next_state: execute_layer_relation.awaiting_payload_status
+      evidence:
+        file: beacon_node/beacon_chain/src/block_verification.rs
+        function: process_new_payload
+        lines:
+        - 800
+        - 825
+  - id: execute_layer_relation.awaiting_payload_status
+    label: Awaiting Payload Status
+    category: exec_layer
+    transitions:
+    - guard: PayloadStatusIsAccepted
+      actions:
+      - ApplyBlockToForkChoice
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: beacon_node/beacon_chain/src/block_verification.rs
+        function: process_new_payload
+        lines:
+        - 830
+        - 840
+    - guard: NOT ExecutionPayloadIsValid
+      actions:
+      - InvalidateBlockOnInvalidPayload
+      - MarkBlockAsInvalid
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: beacon_node/beacon_chain/src/block_verification.rs
+        function: process_new_payload
+        lines:
+        - 841
+        - 855
+    - guard: PayloadStatusIsSyncing
+      actions:
+      - ProcessBlockOptimistically
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: beacon_node/beacon_chain/src/block_verification.rs
+        function: process_new_payload
+        lines:
+        - 856
+        - 865
+  - id: execute_layer_relation.updating_fork_choice
+    label: Updating Fork Choice
+    category: fork_choice
+    transitions:
+    - guard: IsExecutionEngineOnline
+      actions:
+      - NotifyExecutionEngineOfForkChoiceUpdate
+      next_state: execute_layer_relation.awaiting_fcu_response
+      evidence:
+        file: beacon_node/execution_layer/src/engine.rs
+        function: ExecutionLayer::engine_forkchoice_updated_v2
+        lines:
+        - 200
+        - 230
+  - id: execute_layer_relation.awaiting_fcu_response
+    label: Awaiting ForkChoiceUpdated Response
+    category: exec_layer
+    transitions:
+    - guard: ForkChoiceUpdateIsValid
+      actions: []
+      next_state: execute_layer_relation.idle
+      evidence:
+        file: beacon_node/execution_layer/src/engine.rs
+        function: ExecutionLayer::engine_forkchoice_updated_v2
+        lines:
+        - 235
+        - 245
+    - guard: NOT ForkChoiceUpdateIsValid
+      actions:
+      - HaltOnInvalidForkchoiceUpdate
+      next_state: execute_layer_relation.critical_error
+      evidence:
+        file: beacon_node/execution_layer/src/engine.rs
+        function: ExecutionLayer::engine_forkchoice_updated_v2
+        lines:
+        - 246
+        - 255
+  - id: execute_layer_relation.critical_error
+    label: Critical Error
+    category: error_handling
+    transitions: []
+_iteration: 1

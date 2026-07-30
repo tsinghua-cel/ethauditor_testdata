@@ -1,0 +1,233 @@
+version: 17
+client: teku
+generated_at: '2024-07-30T12:00:00Z'
+guards: []
+actions: []
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: initial_sync
+  initial_state: initial_sync.initializing
+  states:
+  - id: initial_sync.initializing
+    label: Initializing Sync Services
+    category: Setup
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - TransitionToInitialSyncing
+      - StartRangeSync
+      - StartBlockFetcher
+      - StartBatchProcessor
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/SyncService.java
+        function: startInitialSync
+        lines:
+        - 140
+        - 149
+  - id: initial_sync.selecting_sync_target
+    label: Selecting Sync Target and Peer
+    category: Peer Management
+    transitions:
+    - guard: IsSyncTargetKnown
+      actions:
+      - SetSyncTarget
+      next_state: initial_sync.requesting_blocks
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/forward/multipeer/RangeSync.java
+        function: start
+        lines:
+        - 105
+        - 106
+    - guard: HasNoAvailableSyncPeer
+      actions:
+      - ReportNoAvailableSyncPeer
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/forward/multipeer/RangeSync.java
+        function: selectPeerAndRequestBlocks
+        lines:
+        - 147
+        - 148
+  - id: initial_sync.requesting_blocks
+    label: Requesting Blocks from Peer
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - TrackActiveRangeSyncRequest
+      - SendBlocksByRangeRequest
+      next_state: initial_sync.awaiting_response
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/forward/multipeer/RangeSync.java
+        function: selectPeerAndRequestBlocks
+        lines:
+        - 152
+        - 153
+  - id: initial_sync.awaiting_response
+    label: Waiting for Peer Response
+    category: Network I/O
+    transitions:
+    - guard: IsPeerRespondingToRangeRequest
+      actions:
+      - UntrackActiveRangeSyncRequest
+      - UnmarkPeerBusyForRangeSync
+      - ProcessRangeSyncResponse
+      next_state: initial_sync.processing_blocks
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/forward/multipeer/RangeSync.java
+        function: onBlocksReceived
+        lines:
+        - 191
+        - 193
+    - guard: IsRangeSyncPeerTimedOut
+      actions:
+      - UntrackActiveRangeSyncRequest
+      - UnmarkPeerBusyForRangeSync
+      - HandleRangeSyncTimeout
+      - PenalizePeer
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/forward/multipeer/RangeSync.java
+        function: onPeerDisconnectedOrTimedOut
+        lines:
+        - 208
+        - 213
+  - id: initial_sync.processing_blocks
+    label: Processing Received Block Batch
+    category: Block Processing
+    transitions:
+    - guard: BlocksInBatchValid
+      actions:
+      - ProcessReceivedBlocks
+      - ApplyBlocksToForkChoice
+      next_state: initial_sync.checking_progress
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/forward/multipeer/BatchProcessor.java
+        function: processBlocks
+        lines:
+        - 111
+        - 114
+    - guard: NOT BlocksInBatchValid
+      actions:
+      - PenalizePeerForInvalidResponse
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/forward/multipeer/BatchProcessor.java
+        function: processBlocks
+        lines:
+        - 115
+        - 115
+  - id: initial_sync.checking_progress
+    label: Checking Sync Progress
+    category: Sync Management
+    transitions:
+    - guard: IsSyncTargetReached
+      actions:
+      - StopBlockFetcher
+      - StopBatchProcessor
+      - TransitionToRegularSync
+      next_state: initial_sync.backfilling_check
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/forward/multipeer/RangeSync.java
+        function: checkSyncProgress
+        lines:
+        - 228
+        - 230
+    - guard: NOT IsSyncTargetReached
+      actions:
+      - UpdateSyncProgress
+      next_state: initial_sync.requesting_blocks
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/forward/multipeer/RangeSync.java
+        function: checkSyncProgress
+        lines:
+        - 232
+        - 232
+  - id: initial_sync.backfilling_check
+    label: Checking Backfill Requirement
+    category: Sync Management
+    transitions:
+    - guard: ShouldBackfillHistoricalBlocks
+      actions:
+      - StartBackfillSync
+      next_state: initial_sync.backfilling_blocks
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/SyncService.java
+        function: lambda$finishInitialSync$1
+        lines:
+        - 168
+        - 168
+    - guard: NOT ShouldBackfillHistoricalBlocks
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/SyncService.java
+        function: lambda$finishInitialSync$1
+        lines:
+        - 170
+        - 170
+  - id: initial_sync.backfilling_blocks
+    label: Backfilling Historical Blocks
+    category: Sync Management
+    transitions:
+    - guard: IsBackfillComplete
+      actions:
+      - TransitionToRegularSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/backfill/BackfillSync.java
+        function: lambda$start$0
+        lines:
+        - 68
+        - 68
+    - guard: 'TRUE'
+      actions:
+      - BackfillHistoricalBlocks
+      next_state: initial_sync.backfilling_blocks
+      evidence:
+        file: teku/sync/src/main/java/org/ethereum/teku/sync/backfill/BackfillSync.java
+        function: lambda$start$0
+        lines:
+        - 64
+        - 64
+- id: regular_sync
+  name: Regular Sync
+  description: Maintains chain head via GossipSub. Subscribes to beacon_block, beacon_attestation,
+    beacon_aggregate_and_proof, etc. Validates received blocks (slot, proposer, BLS,
+    state transition), imports them, updates fork-choice. Handles missing parents
+    via BeaconBlocksByRoot. Falls back to range sync if too far behind.
+  mode: regular_sync
+  initial_state: regular_sync.listening_gossip
+  states:
+  - id: regular_sync.listening_gossip
+    label: Listening for Gossip Messages
+    category: Network I/O
+    transitions:
+    - guard: IsGossipMessageDecodable
+      actions:
+      - DecodeGossipMessage
+      next_state: regular_sync.validating_gossip_message
+      evidence:
+        file: teku/networking/eth2/src/main/java/org/ethereum/teku/networking/eth2/gossip/AbstractGossipManager.java
+        function: onGossipMessage
+        lines:
+        - 120
+        - 120
+    - guard: NOT IsGossipMessageDecodable
+      actions:
+      - PenalizeGossipPeer
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: teku/networking/eth2/src/main/java/org/ethereum/teku/networking/eth2/gossip/AbstractGossipManager.java
+        function: onGossipMessage
+        lines:
+        - 122
+        - 122
+_iteration: 9

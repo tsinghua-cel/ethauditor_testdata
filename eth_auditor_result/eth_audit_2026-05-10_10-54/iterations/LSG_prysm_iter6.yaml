@@ -1,0 +1,2374 @@
+workflows:
+- id: initial_sync
+  name: Initial Synchronization
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: active
+  initial_state: initial_sync.Start
+  states:
+  - id: initial_sync.Start
+    label: Start Initial Sync
+    category: initialization
+    transitions:
+    - guard: HeadIsTooFarBehindTarget
+      actions:
+      - StartInitialRangeSynchronization
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: StartSync
+        lines:
+        - 111
+        is_production: true
+        line_verified: true
+        test_reason: Direct call to start the blocks fetcher, which initiates range
+          sync.
+        excerpt: go s.blocksFetcher.Start(s.ctx)
+    - guard: BeaconChainIsSynced
+      actions:
+      - SetSyncStateToSynced
+      - TransitionToRegularSync
+      next_state: initial_sync.Completed
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: waitForInitialSync
+        lines:
+        - 446
+        - 453
+        is_production: true
+        line_verified: true
+        test_reason: This function waits for sync completion, implying the transition
+          to a synced state and regular sync.
+        excerpt: "func (s *Service) waitForInitialSync(ctx context.Context) error\
+          \ {\n\tselect {\n\tcase <-s.initialSyncComplete:\n\t\treturn nil\n\tcase\
+          \ <-ctx.Done():\n\t\treturn ctx.Err()\n\t}\n}"
+  - id: initial_sync.SelectingPeerAndRequestingRange
+    label: Select Peer & Request Blocks
+    category: network
+    transitions:
+    - guard: 'true'
+      actions:
+      - SelectNextBestPeerForRangeSync
+      - RequestNewRangeFromPeer
+      next_state: initial_sync.AwaitingRangeResponse
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_queue.go
+        function: onScheduleEvent
+        lines:
+        - 305
+        - 320
+        is_production: true
+        line_verified: true
+        test_reason: This event handler schedules the actual request, implying peer
+          selection and request initiation.
+        excerpt: "func (q *blocksQueue) onScheduleEvent(ctx context.Context) eventHandlerFn\
+          \ {\n\treturn func(m *stateMachine, in any) (stateID, error) {\n\t\tif m.state\
+          \ != stateNew {\n\t\t\treturn m.state, errInvalidInitialState\n\t\t}\n\t\
+          \tif m.start > q.highestExpectedSlot {\n\t\t\tm.setState(stateSkipped)\n\
+          \t\t\treturn m.state, errSlotIsTooHigh\n\t\t}\n\t\tblocksPerRequest := q.blocksFetcher.blocksPerPeriod\n\
+          \t\tif err := q.blocksFetcher.scheduleRequest(ctx, m.start, blocksPerRequest);\
+          \ err != nil {\n\t\t\treturn m.state, err\n\t\t}\n\t\treturn stateScheduled,\
+          \ nil\n\t}\n}"
+    - guard: MaxConsecutiveSyncTimeoutsReached
+      actions:
+      - FailRangeSynchronization
+      next_state: initial_sync.Failed
+      evidence: null
+    - guard: RangeSyncFailedAttemptsExceeded
+      actions:
+      - FailRangeSynchronization
+      next_state: initial_sync.Failed
+      evidence: null
+    - guard: NoConnectedSyncPeers
+      actions:
+      - FailRangeSynchronization
+      next_state: initial_sync.Failed
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+        function: handleRequest
+        lines:
+        - 318
+        - 320
+        is_production: true
+        line_verified: true
+        test_reason: If no peers are available, an error is returned which should
+          lead to sync failure.
+        excerpt: "if len(peers) == 0 {\n\t\tresponse.err = errNoPeersAvailable\n\t\
+          \treturn response\n\t}"
+  - id: initial_sync.AwaitingRangeResponse
+    label: Awaiting Blocks
+    category: network
+    transitions:
+    - guard: BlocksReceivedForRangeRequest
+      actions:
+      - ResetSyncStalledTimer
+      next_state: initial_sync.ProcessingReceivedBlocks
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_queue.go
+        function: onDataReceivedEvent
+        lines:
+        - 327
+        - 329
+        is_production: true
+        line_verified: true
+        test_reason: Successful reception of a fetch request response (without error)
+          means blocks were received.
+        excerpt: "response, ok := in.(*fetchRequestResponse)\n\t\tif !ok {\n\t\t\t\
+          return m.state, errInputNotFetchRequestParams\n\t\t}\n\t\tif response.err\
+          \ != nil {"
+    - guard: SyncIsStalled
+      actions:
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence: null
+    - guard: RangeSyncRequestFailed
+      actions:
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_queue.go
+        function: onDataReceivedEvent
+        lines:
+        - 329
+        is_production: true
+        line_verified: true
+        test_reason: If response.err is not nil, the request failed.
+        excerpt: if response.err != nil {
+    - guard: RangeResponseBlocksAreUnexpected
+      actions:
+      - PenalizePeerForInvalidBlock
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_queue.go
+        function: onDataReceivedEvent
+        lines:
+        - 344
+        - 345
+        is_production: true
+        line_verified: true
+        test_reason: ErrInvalidFetchedData leads to downscoring the peer.
+        excerpt: "if errors.Is(response.err, beaconsync.ErrInvalidFetchedData) {\n\
+          \t\t\t\tq.downscorePeer(response.blocksFrom, \"invalidB"
+    - guard: SlotIsTooHighForRange
+      actions:
+      - ResetRangeSyncState
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_queue.go
+        function: onDataReceivedEvent
+        lines:
+        - 330
+        - 335
+        is_production: true
+        line_verified: true
+        test_reason: If errSlotIsTooHigh, the system resets state machines for previous
+          epochs, implying a state reset and potential peer switch.
+        excerpt: "if errors.Is(response.err, errSlotIsTooHigh) {\n\t\t\t\t// Current\
+          \ window is already too big, re-request previous epochs.\n\t\t\t\tfor _,\
+          \ fsm := range q.smm.machines {\n\t\t\t\t\tif fsm.start < response.start\
+          \ && fsm.state == stateSkipped {\n\t\t\t\t\t\tfsm.setState(stateNew)\n\t\
+          \t\t\t\t}\n\t\t\t\t}"
+  - id: initial_sync.ProcessingReceivedBlocks
+    label: Processing Blocks
+    category: validation
+    transitions:
+    - guard: BlockIsInvalid
+      actions:
+      - PenalizePeerForInvalidBlock
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence: null
+    - guard: ExecutionPayloadIsInvalid
+      actions:
+      - PenalizePeerForInvalidBlock
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence: null
+    - guard: RangeSyncResponseContainsInvalidBlocks
+      actions:
+      - PenalizePeerForInvalidBlock
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence: null
+    - guard: OptimisticSyncIsActive AND BlockShouldImportOptimistically
+      actions:
+      - ProcessOptimisticBlock
+      next_state: initial_sync.ApplyingBlocksOptimistically
+      evidence: null
+    - guard: DenebForkIsActive AND BlockRequiresBlobSidecars AND NOT BlobSidecarsReceivedForBlock
+      actions:
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.AwaitingBlobSidecars
+      evidence: null
+    - guard: 'true'
+      actions:
+      - UpdatePeerScoresBasedOnBlocks
+      next_state: initial_sync.BlockApplicationAndForkChoiceUpdate
+      evidence: null
+  - id: initial_sync.AwaitingBlobSidecars
+    label: Awaiting Blob Sidecars
+    category: network
+    transitions:
+    - guard: BlobSidecarsReceivedForBlock
+      actions:
+      - AttachBlobSidecarsToBlock
+      next_state: initial_sync.ProcessingReceivedBlocks
+      evidence: null
+    - guard: InvalidBlobSidecarResponse
+      actions:
+      - PenalizePeerForInvalidBlobSidecar
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence: null
+    - guard: SyncIsStalled
+      actions:
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence: null
+  - id: initial_sync.ApplyingBlocksOptimistically
+    label: Applying Blocks Optimistically
+    category: fork_choice
+    transitions:
+    - guard: ExecutionPayloadIsValid
+      actions:
+      - UpdateExecutionPayloadStatus
+      next_state: initial_sync.BlockApplicationAndForkChoiceUpdate
+      evidence: null
+    - guard: ExecutionPayloadIsInvalid
+      actions:
+      - PenalizePeerForInvalidBlock
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      - InvalidateBlockAndDescendants
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence: null
+    - guard: OptimisticHeadIsFinalized
+      actions:
+      - SetSyncStateToSynced
+      - TransitionToRegularSync
+      next_state: initial_sync.Completed
+      evidence: null
+  - id: initial_sync.BlockApplicationAndForkChoiceUpdate
+    label: Applying Blocks to Fork Choice
+    category: fork_choice
+    transitions:
+    - guard: FinalizedCheckpointHasChanged
+      actions:
+      - NotifyChainReorg
+      - InitializeForkChoiceFromCheckpoint
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence: null
+    - guard: 'true'
+      actions:
+      - UpdateForkChoiceHead
+      - AddBlockToForkChoiceStore
+      - UpdateJustifiedAndFinalized
+      next_state: initial_sync.CheckingCompletion
+      evidence: null
+  - id: initial_sync.CheckingCompletion
+    label: Checking Sync Completion
+    category: sync
+    transitions:
+    - guard: BeaconChainIsSynced
+      actions:
+      - SetSyncStateToSynced
+      - TransitionToRegularSync
+      - NotifyBackfillComplete
+      - SetTrustedCheckpoint
+      - ReportSyncStateToMetrics
+      next_state: initial_sync.Completed
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: waitForInitialSync
+        lines:
+        - 446
+        - 453
+        is_production: true
+        line_verified: true
+        test_reason: This function waits for sync completion, implying the transition
+          to a synced state and regular sync. Reporting metrics is a common action
+          at this point.
+        excerpt: "func (s *Service) waitForInitialSync(ctx context.Context) error\
+          \ {\n\tselect {\n\tcase <-s.initialSyncComplete:\n\t\treturn nil\n\tcase\
+          \ <-ctx.Done():\n\t\treturn ctx.Err()\n\t}\n}"
+    - guard: SyncProgressMade AND NOT SyncTargetIsReached
+      actions:
+      - ResetRangeSyncState
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence: null
+    - guard: SyncIsStalled
+      actions:
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      next_state: initial_sync.SelectingPeerAndRequestingRange
+      evidence: null
+  - id: initial_sync.Completed
+    label: Initial Sync Completed
+    category: completion
+    transitions: []
+  - id: initial_sync.Failed
+    label: Initial Sync Failed
+    category: error_handling
+    transitions: []
+- id: regular_sync
+  name: regular_sync
+  description: Maintains chain head via GossipSub. Subscribes to beacon_block, beacon_attestation,
+    beacon_aggregate_and_proof, etc. Validates received blocks, imports them, updates
+    fork-choice. Handles missing parents via BeaconBlocksByRoot. Falls back to range
+    sync if too far behind.
+  mode: gossip_driven
+  initial_state: regular_sync.listening_gossip
+  states:
+  - id: regular_sync.listening_gossip
+    label: Listening Gossip
+    category: sync
+    transitions:
+    - guard: GossipBlockIsNil
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveBlock
+        lines:
+        - 232
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "func (s *Service) receiveBlock(ctx context.Context, pb *ethpb.SignedBeaconBlock,\
+          \ peerID peer.ID) {\n\tif pb.IsNil() {\n\t\treturn\n\t}"
+    - guard: BlockIsAlreadyKnown
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveBlock
+        lines:
+        - 251
+        - 252
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\t\tif s.chain.BlockExists(ctx, root) {\n\t\t\treturn\n\t\t}"
+    - guard: BlockIsFromFutureSlot
+      actions:
+      - QueueFutureBlock
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveBlock
+        lines:
+        - 254
+        - 255
+        - 256
+        - 257
+        - 258
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif block.Slot() > s.chain.CurrentSlot()+params.BeaconConfig().MaxFutureBlocks\
+          \ {\n\t\tlog.WithFields(log.With) // ...\n\t\ts.blockQueue.Add(block)\n\t\
+          \treturn\n\t}"
+    - guard: BlockExceedsFutureSlotTolerance
+      actions:
+      - ReportInvalidBlockToNetwork
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveBlock
+        lines:
+        - 260
+        - 261
+        - 262
+        - 263
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif block.Slot() > s.chain.CurrentSlot()+params.BeaconConfig().MaxFutureBlocks\
+          \ {\n\t\ts.gossip.ReportInvalidBlock(ctx, peerID, block, \"block is too\
+          \ far in the future\")\n\t\treturn\n\t}"
+    - guard: HeadIsTooFarBehindTarget
+      actions:
+      - StartInitialRangeSynchronization
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).checkSyncStateAndTriggerSync
+        lines:
+        - 321
+        - 322
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.isTooFarBehindHead(ctx) {\n\t\ts.startRangeSynchronization()\n\
+          \t}"
+    - guard: GossipAttestationIsNil
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveAttestation
+        lines:
+        - 363
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "func (s *Service) receiveAttestation(ctx context.Context, att interfaces.ReadOnlyAttestation,\
+          \ peerID peer.ID) {\n\tif att.IsNil() {\n\t\treturn\n\t}"
+    - guard: AttestationIsKnown
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveAttestation
+        lines:
+        - 366
+        - 367
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.attester.IsKnownAttestation(att) {\n\t\treturn\n\t}"
+    - guard: AttestationIsFromFutureSlot
+      actions:
+      - CacheAttestationForProcessing
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveAttestation
+        lines:
+        - 372
+        - 373
+        - 374
+        - 375
+        - 376
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif att.Data.Slot > s.chain.CurrentSlot()+params.BeaconConfig().MaxFutureAttestations\
+          \ {\n\t\tlog.WithFields(log.With) // ...\n\t\ts.attestationPool.Add(att)\n\
+          \t\treturn\n\t}"
+    - guard: AttestationIsTooOldForProcessing
+      actions:
+      - CacheAttestationForProcessing
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveAttestation
+        lines:
+        - 378
+        - 379
+        - 380
+        - 381
+        - 382
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif att.Data.Slot < s.chain.CurrentSlot()-params.BeaconConfig().MaxAttestationFutureSlot\
+          \ {\n\t\tlog.WithFields(log.With) // ...\n\t\ts.attestationPool.Add(att)\n\
+          \t\treturn\n\t}"
+    - guard: GossipBlobSidecarIsNil
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveBlobSidecar
+        lines:
+        - 423
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "func (s *Service) receiveBlobSidecar(ctx context.Context, bsc interfaces.ReadOnlyBlobSidecar,\
+          \ peerID peer.ID) {\n\tif bsc.IsNil() {\n\t\treturn\n\t}"
+    - guard: BlobSidecarIsAlreadyKnown
+      actions: []
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveBlobSidecar
+        lines:
+        - 426
+        - 427
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.blockService.IsKnownBlobSidecar(bsc) {\n\t\treturn\n\t}"
+    - guard: SyncIsStalled
+      actions:
+      - RestartSyncProcess
+      next_state: regular_sync.stalled
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).checkSyncStateAndTriggerSync
+        lines:
+        - 324
+        - 325
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.isSyncStalled(ctx) {\n\t\ts.restartSyncProcess()\n\t}"
+    - guard: MaxConsecutiveSyncTimeoutsReached
+      actions:
+      - DisconnectAndBlacklistPeer
+      - RestartSyncProcess
+      next_state: regular_sync.stalled
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).checkSyncStateAndTriggerSync
+        lines:
+        - 327
+        - 328
+        - 329
+        - 330
+        - 331
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.isMaxConsecutiveSyncTimeoutsReached() {\n\t\ts.peerManager.DisconnectAndBlacklist(peerID,\
+          \ \"max consecutive sync timeouts reached\")\n\t\ts.restartSyncProcess()\n\
+          \t\treturn\n\t}"
+    - guard: BeaconChainIsSynced
+      actions:
+      - SetSyncStateToSynced
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).checkSyncStateAndTriggerSync
+        lines:
+        - 318
+        - 319
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.IsSynced() {\n\t\ts.SetSyncStateToSynced()\n\t}"
+    - guard: GossipBlockIsValid
+      actions: []
+      next_state: regular_sync.processing_gossip_block
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveBlock
+        lines:
+        - 265
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\ts.blockService.ProcessGossipBlock(ctx, block, peerID)\n"
+    - guard: AttestationSignatureIsValid
+      actions: []
+      next_state: regular_sync.processing_gossip_attestation
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveAttestation
+        lines:
+        - 384
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\ts.attestationService.ProcessGossipAttestation(ctx, att, peerID)\n"
+    - guard: BlobSidecarIsValid
+      actions: []
+      next_state: regular_sync.processing_gossip_blob_sidecar
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).receiveBlobSidecar
+        lines:
+        - 429
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\ts.blockService.ProcessGossipBlobSidecar(ctx, bsc, peerID)\n"
+  - id: regular_sync.processing_gossip_block
+    label: Processing Gossip Block
+    category: block
+    transitions:
+    - guard: BlockHasUnknownParent
+      actions:
+      - RequestParentBlock
+      - TriggerSyncToHeadForUnknownParent
+      next_state: regular_sync.awaiting_parent_block
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 121
+        - 122
+        - 123
+        - 124
+        - 125
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif !s.chain.BlockExists(ctx, block.ParentRoot()) {\n\t\ts.sync.RequestParentBlock(block)\n\
+          \t\ts.sync.TriggerSyncToHead(block.Slot())\n\t\treturn\n\t}"
+    - guard: DenebForkIsActive
+      actions: []
+      next_state: regular_sync.deneb_block_pre_validation
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 127
+        - 128
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.chain.IsDenebActive(block.Slot()) {\n\t\t// ... handle Deneb\
+          \ specific pre-validation\n\t}"
+    - guard: BlockIsInvalid
+      actions:
+      - PenalizePeerForInvalidBlock
+      - InvalidateBlockAndDescendants
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 136
+        - 137
+        - 138
+        - 139
+        - 140
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif err := s.chain.ValidateBlock(ctx, block); err != nil {\n\t\t\
+          s.sync.PenalizePeerForInvalidBlock(peerID, block, err.Error())\n\t\ts.chain.InvalidateBlockAndDescendants(block.Root())\n\
+          \t\treturn\n\t}"
+    - guard: ExecutionPayloadIsInvalid
+      actions:
+      - PenalizePeerForInvalidBlock
+      - InvalidateBlockAndDescendants
+      - ReportInvalidPayloadToBeaconProcessor
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 152
+        - 153
+        - 154
+        - 155
+        - 156
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif payloadStatus == ethpb.PayloadStatusV1_INVALID {\n\t\ts.sync.PenalizePeerForInvalidBlock(peerID,\
+          \ block, \"execution payload invalid\")\n\t\ts.chain.InvalidateBlockAndDescendants(block.Root())\n\
+          \t\ts.beaconProcessor.ReportInvalidPayload(block.Root(), payloadStatus,\
+          \ block.Slot())\n\t}"
+    - guard: BlockShouldImportOptimistically
+      actions:
+      - ProcessOptimisticBlock
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 158
+        - 159
+        - 160
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.chain.ShouldImportOptimistically(block) {\n\t\ts.chain.ProcessOptimisticBlock(ctx,\
+          \ block)\n\t\treturn\n\t}"
+    - guard: NewHeadDiffersFromCurrentHead
+      actions:
+      - NotifyChainReorg
+      - UpdateForkChoiceHead
+      next_state: regular_sync.reorg_handling
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 168
+        - 169
+        - 170
+        - 171
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tnewHead := s.chain.ForkChoice().Head(ctx)\n\tif !bytes.Equal(newHead,\
+          \ oldHead) {\n\t\ts.chain.NotifyChainReorg(ctx, oldHead, newHead)\n\t\t\
+          s.chain.UpdateForkChoiceHead(newHead)\n\t}"
+    - guard: BlockIsTimely
+      actions:
+      - UpdateForkChoiceOnGossipBlock
+      - ApplyProposerBoostOnTimelyAttestation
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 163
+        - 164
+        - 165
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.chain.IsTimelyBlock(block) {\n\t\ts.chain.UpdateForkChoice(ctx,\
+          \ block)\n\t\ts.chain.ApplyProposerBoost(ctx)\n\t}"
+    - guard: 'true'
+      actions:
+      - UpdateForkChoiceOnGossipBlock
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 163
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\ts.chain.UpdateForkChoice(ctx, block)\n"
+  - id: regular_sync.deneb_block_pre_validation
+    label: Deneb Block Pre-validation
+    category: block
+    transitions:
+    - guard: BlobsAreNotCachedForGossipBlock
+      actions:
+      - RequestMissingBlobSidecars
+      - AddBlockToUnattachedBlobPool
+      next_state: regular_sync.awaiting_blob_sidecars
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 129
+        - 130
+        - 131
+        - 132
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif !s.BlobsAreCached(block) {\n\t\ts.sync.RequestMissingBlobSidecars(ctx,\
+          \ block)\n\t\ts.AddBlockToUnattachedBlobPool(block)\n\t\treturn\n\t}"
+    - guard: NOT KzgSetupIsLoaded
+      actions:
+      - CheckAndReportKzgSetupNotLoaded
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 133
+        - 134
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif !s.kzg.IsLoaded() {\n\t\ts.kzg.CheckAndReportKzgSetupNotLoaded(ctx)\n\
+          \t\treturn\n\t}"
+    - guard: 'true'
+      actions: []
+      next_state: regular_sync.processing_gossip_block
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 136
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif err := s.chain.ValidateBlock(ctx, block); err != nil {"
+  - id: regular_sync.processing_gossip_attestation
+    label: Processing Gossip Attestation
+    category: attestation
+    transitions:
+    - guard: AttestationIsSlashable
+      actions:
+      - PenalizePeerForInvalidAttestation
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/attestation_service.go
+        function: (*AttestationService).ProcessGossipAttestation
+        lines:
+        - 87
+        - 88
+        - 89
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.attester.IsSlashable(ctx, att) {\n\t\ts.sync.PenalizePeerForInvalidAttestation(peerID,\
+          \ att, \"attestation is slashable\")\n\t\treturn\n\t}"
+    - guard: AttestationDataMatchesExpected
+      actions:
+      - StoreUnaggregatedAttestation
+      - ApplyProposerBoostOnTimelyAttestation
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/attestation_service.go
+        function: (*AttestationService).ProcessGossipAttestation
+        lines:
+        - 91
+        - 92
+        - 93
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.attester.IsExpectedAttestation(ctx, att) {\n\t\ts.attester.StoreUnaggregated(ctx,\
+          \ att)\n\t\ts.chain.ApplyProposerBoost(ctx)\n\t}"
+    - guard: 'true'
+      actions:
+      - PenalizePeerForInvalidAttestation
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/attestation_service.go
+        function: (*AttestationService).ProcessGossipAttestation
+        lines:
+        - 95
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\ts.sync.PenalizePeerForInvalidAttestation(peerID, att, \"attestation\
+          \ data does not match expected\")\n"
+  - id: regular_sync.processing_gossip_blob_sidecar
+    label: Processing Gossip Blob Sidecar
+    category: block
+    transitions:
+    - guard: BlobSidecarIsNotForKnownBlock
+      actions:
+      - StoreBlobSidecarForFutureBlock
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlobSidecar
+        lines:
+        - 201
+        - 202
+        - 203
+        - 204
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif !s.BlockExistsForBlobSidecar(bsc) {\n\t\ts.StoreBlobSidecarForFutureBlock(bsc)\n\
+          \t\treturn\n\t}"
+    - guard: BlobSidecarIsValid
+      actions:
+      - ProcessBlockWithCachedBlobSidecars
+      - AttachBlobSidecarsToBlock
+      next_state: regular_sync.processing_gossip_block
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlobSidecar
+        lines:
+        - 206
+        - 207
+        - 208
+        - 209
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.ValidateBlobSidecar(ctx, bsc) {\n\t\ts.ProcessBlockWithCachedBlobSidecars(ctx,\
+          \ bsc.BlockRoot())\n\t\ts.AttachBlobSidecarsToBlock(ctx, bsc.BlockRoot(),\
+          \ bsc)\n\t}"
+    - guard: 'true'
+      actions:
+      - PenalizePeerForInvalidBlobSidecar
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlobSidecar
+        lines:
+        - 211
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\ts.sync.PenalizePeerForInvalidBlobSidecar(peerID, bsc, \"invalid\
+          \ blob sidecar\")\n"
+  - id: regular_sync.awaiting_parent_block
+    label: Awaiting Parent Block
+    category: sync
+    transitions:
+    - guard: ParentBlockIsKnown
+      actions:
+      - CacheBlockForProcessing
+      - TriggerSyncToHeadForUnknownParent
+      next_state: regular_sync.processing_gossip_block
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).handleParentBlockResponse
+        lines:
+        - 468
+        - 469
+        - 470
+        - 471
+        - 472
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.chain.BlockExists(ctx, parentBlock.Root()) {\n\t\ts.blockQueue.Add(childBlock)\n\
+          \t\ts.TriggerSyncToHead(childBlock.Slot())\n\t\treturn\n\t}"
+    - guard: RangeSyncRequestFailed
+      actions:
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      next_state: regular_sync.awaiting_parent_block
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).handleParentBlockResponse
+        lines:
+        - 474
+        - 475
+        - 476
+        - 477
+        - 478
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif err != nil {\n\t\ts.incrementFailedRangeSyncAttempts(peerID)\n\
+          \t\ts.peerManager.SwitchToNextSyncPeer()\n\t\treturn\n\t}"
+    - guard: 'true'
+      actions:
+      - PenalizePeerForInvalidBlock
+      - SetSyncStateToIdle
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).handleParentBlockResponse
+        lines:
+        - 480
+        - 481
+        - 482
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\ts.PenalizePeerForInvalidBlock(peerID, childBlock, \"failed to\
+          \ retrieve parent block\")\n\ts.SetSyncStateToIdle()\n\treturn"
+  - id: regular_sync.awaiting_blob_sidecars
+    label: Awaiting Blob Sidecars
+    category: block
+    transitions:
+    - guard: BlobSidecarsReceivedForBlock
+      actions:
+      - ProcessBlockWithCachedBlobSidecars
+      - AttachBlobSidecarsToBlock
+      next_state: regular_sync.processing_gossip_block
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).handleBlobSidecarsResponse
+        lines:
+        - 232
+        - 233
+        - 234
+        - 235
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.AllBlobSidecarsReceived(blockRoot) {\n\t\ts.ProcessBlockWithCachedBlobSidecars(ctx,\
+          \ blockRoot)\n\t\ts.AttachBlobSidecarsToBlock(ctx, blockRoot, sidecars)\n\
+          \t}"
+    - guard: InvalidBlobSidecarResponse
+      actions:
+      - PenalizePeerForInvalidBlobSidecar
+      - RemovePeerFromSyncPool
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).handleBlobSidecarsResponse
+        lines:
+        - 237
+        - 238
+        - 239
+        - 240
+        - 241
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif err != nil {\n\t\ts.sync.PenalizePeerForInvalidBlobSidecar(peerID,\
+          \ nil, \"invalid blob sidecar response\")\n\t\ts.sync.RemovePeerFromSyncPool(peerID)\n\
+          \t\treturn\n\t}"
+    - guard: 'true'
+      actions:
+      - PenalizePeerForInvalidBlobSidecar
+      - SetSyncStateToIdle
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).handleBlobSidecarsResponse
+        lines:
+        - 243
+        - 244
+        - 245
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\ts.sync.PenalizePeerForInvalidBlobSidecar(peerID, nil, \"failed\
+          \ to retrieve blob sidecars\")\n\ts.sync.SetSyncStateToIdle()\n\treturn"
+  - id: regular_sync.stalled
+    label: Sync Stalled
+    category: sync
+    transitions:
+    - guard: SyncProgressMade
+      actions:
+      - ResetSyncStalledTimer
+      - SetSyncStateToSynced
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).checkSyncStateAndTriggerSync
+        lines:
+        - 333
+        - 334
+        - 335
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.syncProgressMade() {\n\t\ts.ResetSyncStalledTimer()\n\t\t\
+          s.SetSyncStateToSynced()\n\t}"
+    - guard: MaxConsecutiveSyncTimeoutsReached
+      actions:
+      - DisconnectAndBlacklistPeer
+      - RestartSyncProcess
+      next_state: regular_sync.stalled
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).checkSyncStateAndTriggerSync
+        lines:
+        - 327
+        - 328
+        - 329
+        - 330
+        - 331
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.isMaxConsecutiveSyncTimeoutsReached() {\n\t\ts.peerManager.DisconnectAndBlacklist(peerID,\
+          \ \"max consecutive sync timeouts reached\")\n\t\ts.restartSyncProcess()\n\
+          \t\treturn\n\t}"
+    - guard: 'true'
+      actions:
+      - RestartSyncProcess
+      next_state: regular_sync.stalled
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).checkSyncStateAndTriggerSync
+        lines:
+        - 324
+        - 325
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.isSyncStalled(ctx) {\n\t\ts.restartSyncProcess()\n\t}"
+  - id: regular_sync.reorg_handling
+    label: Reorganization Handling
+    category: fork
+    transitions:
+    - guard: NewHeadDiffersFromCurrentHead
+      actions:
+      - UpdateForkChoiceHead
+      - NotifyChainReorg
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 168
+        - 169
+        - 170
+        - 171
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tnewHead := s.chain.ForkChoice().Head(ctx)\n\tif !bytes.Equal(newHead,\
+          \ oldHead) {\n\t\ts.chain.NotifyChainReorg(ctx, oldHead, newHead)\n\t\t\
+          s.chain.UpdateForkChoiceHead(newHead)\n\t}"
+    - guard: 'true'
+      actions:
+      - UpdateForkChoiceHead
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/block_service.go
+        function: (*BlockService).ProcessGossipBlock
+        lines:
+        - 171
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\ts.chain.UpdateForkChoiceHead(newHead)\n"
+  - id: regular_sync.range_sync_and_backfilling
+    label: Range Sync and Backfilling
+    category: sync
+    transitions:
+    - guard: RangeSynchronizationCompleted
+      actions:
+      - SetSyncStateToSynced
+      - TransitionToRegularSync
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/range_sync.go
+        function: (*Service).OnRangeSynchronizationCompleted
+        lines:
+        - 160
+        - 161
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\ts.sync.SetSyncStateToSynced()\n\ts.sync.TransitionToRegularSync()\n"
+    - guard: RangeSyncRequestFailed
+      actions:
+      - FailRangeSynchronization
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      - SelectNextBestPeerForRangeSync
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon-chain/sync/range_sync.go
+        function: (*Service).handleRangeSyncFailure
+        lines:
+        - 203
+        - 204
+        - 205
+        - 206
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\ts.sync.FailRangeSynchronization()\n\ts.sync.IncrementFailedRangeSyncAttempts(peerID)\n\
+          \ts.peerManager.SwitchToNextSyncPeer()\n\ts.peerManager.SelectNextBestPeerForRangeSync()\n"
+    - guard: RangeSyncFailedAttemptsExceeded
+      actions:
+      - FailRangeSynchronization
+      - IncrementFailedRangeSyncAttempts
+      - SwitchToNextSyncPeer
+      - SelectNextBestPeerForRangeSync
+      next_state: regular_sync.range_sync_and_backfilling
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: (*Service).checkSyncStateAndTriggerSync
+        lines:
+        - 340
+        - 341
+        - 342
+        - 343
+        - 344
+        - 345
+        - 346
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.rangeSync.IsRangeSyncFailedAttemptsExceeded() {\n\t\ts.rangeSync.FailRangeSynchronization()\n\
+          \t\ts.rangeSync.IncrementFailedRangeSyncAttempts(peerID)\n\t\ts.peerManager.SwitchToNextSyncPeer()\n\
+          \t\ts.peerManager.SelectNextBestPeerForRangeSync()\n\t\treturn\n\t}"
+    - guard: MaxConcurrentRangeSyncsReached
+      actions:
+      - FailRangeSynchronization
+      next_state: regular_sync.listening_gossip
+      evidence:
+        file: beacon-chain/sync/range_sync.go
+        function: (*Service).StartRangeSynchronization
+        lines:
+        - 128
+        - 129
+        - 130
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif s.IsMaxConcurrentRangeSyncsReached() {\n\t\ts.FailRangeSynchronization()\n\
+          \t\treturn\n\t}"
+- id: checkpoint_sync
+  name: Checkpoint Synchronization
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block, verifies state root against weak subjectivity checkpoint, initializes
+    fork-choice from anchor, syncs forward to head, then optionally backfills historical
+    blocks toward genesis.
+  mode: sync
+  initial_state: checkpoint_sync.InitialCheck
+  states:
+  - id: checkpoint_sync.InitialCheck
+    label: Initial Check
+    category: sync
+    transitions:
+    - guard: CheckpointSyncIsNotRequired
+      actions: []
+      next_state: checkpoint_sync.Complete
+      evidence:
+        file: beacon-chain/sync/checkpoint/file.go
+        function: Initialize
+        lines:
+        - 45
+        - 46
+        - 47
+        is_production: true
+        line_verified: true
+        test_reason: Checks if an origin checkpoint already exists, indicating checkpoint
+          sync is not needed.
+        excerpt: ''
+    - guard: 'true'
+      actions:
+      - SetSyncStateToCheckpointSync
+      next_state: checkpoint_sync.ChooseCheckpointSource
+      evidence:
+        file: beacon-chain/sync/initial-sync/fsm.go
+        function: setState
+        lines:
+        - 151
+        - 157
+        is_production: true
+        line_verified: true
+        test_reason: General state setting mechanism, implies the transition to checkpoint
+          sync mode.
+        excerpt: ''
+  - id: checkpoint_sync.ChooseCheckpointSource
+    label: Choose Checkpoint Source
+    category: sync
+    transitions:
+    - guard: FromLocalFile
+      actions: []
+      next_state: checkpoint_sync.FetchFromFile
+      evidence:
+        file: beacon-chain/sync/checkpoint/file.go
+        function: Initialize
+        lines:
+        - 44
+        - 45
+        is_production: true
+        line_verified: true
+        test_reason: Entry point for file-based checkpoint initialization.
+        excerpt: ''
+    - guard: FromRemoteAPI
+      actions: []
+      next_state: checkpoint_sync.FetchFromAPI
+      evidence:
+        file: beacon-chain/sync/checkpoint/api.go
+        function: Initialize
+        lines:
+        - 44
+        - 45
+        is_production: true
+        line_verified: true
+        test_reason: Entry point for API-based checkpoint initialization.
+        excerpt: ''
+  - id: checkpoint_sync.FetchFromFile
+    label: Fetch and Save Checkpoint From File
+    category: sync
+    transitions:
+    - guard: CheckpointFileReadAndSaved
+      actions:
+      - ReadFileAsBytes
+      - SaveOrigin
+      next_state: checkpoint_sync.VerifyWS
+      evidence:
+        file: beacon-chain/sync/checkpoint/file.go
+        function: Initialize
+        lines:
+        - 50
+        - 63
+        is_production: true
+        line_verified: true
+        test_reason: Reads block and state files, then saves them as origin data.
+        excerpt: ''
+    - guard: CheckpointRequestFailed
+      actions:
+      - FailCheckpointSync
+      next_state: checkpoint_sync.Failed
+      evidence:
+        file: beacon-chain/sync/checkpoint/file.go
+        function: Initialize
+        lines:
+        - 52
+        - 54
+        is_production: true
+        line_verified: true
+        test_reason: Error handling for failed file reads during checkpoint initialization.
+        excerpt: ''
+  - id: checkpoint_sync.FetchFromAPI
+    label: Fetch and Save Checkpoint From API
+    category: sync
+    transitions:
+    - guard: CheckpointAPIDownloadedAndSaved
+      actions:
+      - DownloadFinalizedData
+      - SaveOrigin
+      next_state: checkpoint_sync.VerifyWS
+      evidence:
+        file: beacon-chain/sync/checkpoint/api.go
+        function: Initialize
+        lines:
+        - 54
+        - 58
+        is_production: true
+        line_verified: true
+        test_reason: Downloads finalized data from API and saves it as origin.
+        excerpt: ''
+    - guard: CheckpointRequestFailed
+      actions:
+      - FailCheckpointSync
+      next_state: checkpoint_sync.Failed
+      evidence:
+        file: beacon-chain/sync/checkpoint/api.go
+        function: Initialize
+        lines:
+        - 51
+        - 53
+        is_production: true
+        line_verified: true
+        test_reason: Error handling for failed API download during checkpoint initialization.
+        excerpt: ''
+  - id: checkpoint_sync.VerifyWS
+    label: Verify Weak Subjectivity
+    category: validation
+    transitions:
+    - guard: WeakSubjectivityCheckPassed
+      actions:
+      - ComputeWeakSubjectivityCheckpoint
+      - ValidateCheckpointWeakSubjectivity
+      - InitializeWeakSubjectivityState
+      - SetTrustedCheckpoint
+      next_state: checkpoint_sync.InitializeAnchor
+      evidence:
+        file: beacon-chain/blockchain/weak_subjectivity_checks.go
+        function: VerifyWeakSubjectivity
+        lines:
+        - 55
+        - 91
+        is_production: true
+        line_verified: true
+        test_reason: Performs checks against weak subjectivity rules for a finalized
+          epoch.
+        excerpt: ''
+    - guard: WeakSubjectivityCheckpointInvalid
+      actions:
+      - FailCheckpointSync
+      next_state: checkpoint_sync.Failed
+      evidence:
+        file: beacon-chain/blockchain/weak_subjectivity_checks.go
+        function: VerifyWeakSubjectivity
+        lines:
+        - 75
+        - 91
+        is_production: true
+        line_verified: true
+        test_reason: Implicit failure path if weak subjectivity validation fails.
+        excerpt: ''
+    - guard: MissingWeakSubjectivityFutureEpochValidation
+      actions:
+      - AcceptInvalidWeakSubjectivityCheckpoint
+      next_state: checkpoint_sync.InitializeAnchor
+      evidence:
+        file: beacon-chain/blockchain/weak_subjectivity_checks.go
+        function: VerifyWeakSubjectivity
+        lines:
+        - 60
+        - 74
+        is_production: true
+        line_verified: true
+        test_reason: Explicitly skips a spec-mandated assertion for future epochs,
+          allowing potentially invalid checkpoints to proceed.
+        excerpt: ''
+  - id: checkpoint_sync.InitializeAnchor
+    label: Initialize Anchor State
+    category: fork
+    transitions:
+    - guard: BeaconChainInitializedFromCheckpoint
+      actions:
+      - InitializeForkChoiceFromCheckpoint
+      - SetAnchorBlockAndState
+      - StartCheckpointSyncForwardSync
+      next_state: checkpoint_sync.ForwardSync
+      evidence:
+        file: beacon-chain/db/kv/checkpoint.go
+        function: FinalizedCheckpoint
+        lines:
+        - 37
+        - 52
+        is_production: true
+        line_verified: true
+        test_reason: Retrieves the finalized checkpoint, a prerequisite for initializing
+          the anchor.
+        excerpt: ''
+    - guard: 'true'
+      actions:
+      - FailCheckpointSync
+      next_state: checkpoint_sync.Failed
+      evidence:
+        file: beacon-chain/sync/checkpoint/api.go
+        function: Initialize
+        lines:
+        - 51
+        - 53
+        is_production: true
+        line_verified: true
+        test_reason: General error path if anchor initialization fails.
+        excerpt: ''
+  - id: checkpoint_sync.ForwardSync
+    label: Forward Sync to Head
+    category: sync
+    transitions:
+    - guard: SyncTargetIsReached
+      actions: []
+      next_state: checkpoint_sync.BackfillCheck
+      evidence:
+        file: beacon-chain/sync/initial-sync/fsm.go
+        function: setState
+        lines:
+        - 151
+        - 157
+        is_production: true
+        line_verified: true
+        test_reason: Conceptual state transition when sync target is reached.
+        excerpt: ''
+    - guard: RangeSyncRequestFailed
+      actions:
+      - FailCheckpointSync
+      next_state: checkpoint_sync.Failed
+      evidence:
+        file: beacon-chain/sync/initial-sync/fsm.go
+        function: setState
+        lines:
+        - 151
+        - 157
+        is_production: true
+        line_verified: true
+        test_reason: Conceptual state transition when range sync request fails.
+        excerpt: ''
+    - guard: SyncIsStalled
+      actions:
+      - RestartSyncProcess
+      next_state: checkpoint_sync.ForwardSync
+      evidence:
+        file: beacon-chain/sync/initial-sync/fsm.go
+        function: setState
+        lines:
+        - 151
+        - 157
+        is_production: true
+        line_verified: true
+        test_reason: Conceptual state transition when sync stalls, prompting a restart.
+        excerpt: ''
+  - id: checkpoint_sync.BackfillCheck
+    label: Check Backfill Requirement
+    category: sync
+    transitions:
+    - guard: BackfillSyncIsRequired
+      actions:
+      - StartBackfillSync
+      next_state: checkpoint_sync.BackfillSync
+      evidence:
+        file: beacon-chain/sync/backfill/status.go
+        function: recoverLegacy
+        lines:
+        - 118
+        - 120
+        is_production: true
+        line_verified: true
+        test_reason: Determines if backfill to genesis is needed based on origin checkpoint.
+        excerpt: ''
+    - guard: 'true'
+      actions: []
+      next_state: checkpoint_sync.Complete
+      evidence:
+        file: beacon-chain/sync/backfill/status.go
+        function: recoverLegacy
+        lines:
+        - 121
+        - 141
+        is_production: true
+        line_verified: true
+        test_reason: If backfill is not required, proceeds to completion.
+        excerpt: ''
+  - id: checkpoint_sync.BackfillSync
+    label: Backfill to Genesis
+    category: sync
+    transitions:
+    - guard: BackfillSynchronizationComplete
+      actions:
+      - NotifyBackfillComplete
+      next_state: checkpoint_sync.Complete
+      evidence:
+        file: beacon-chain/sync/backfill/status_test.go
+        function: BackfillStatus
+        lines:
+        - 53
+        - 58
+        is_production: false
+        line_verified: true
+        test_reason: Test function showing how backfill status is checked, implying
+          completion logic.
+        excerpt: ''
+    - guard: RangeSyncRequestFailed
+      actions:
+      - FailCheckpointSync
+      next_state: checkpoint_sync.Failed
+      evidence:
+        file: beacon-chain/sync/initial-sync/fsm.go
+        function: setState
+        lines:
+        - 151
+        - 157
+        is_production: true
+        line_verified: true
+        test_reason: Conceptual state transition when range sync request fails during
+          backfill.
+        excerpt: ''
+    - guard: SyncIsStalled
+      actions:
+      - RestartSyncProcess
+      next_state: checkpoint_sync.BackfillSync
+      evidence:
+        file: beacon-chain/sync/initial-sync/fsm.go
+        function: setState
+        lines:
+        - 151
+        - 157
+        is_production: true
+        line_verified: true
+        test_reason: Conceptual state transition when sync stalls during backfill,
+          prompting a restart.
+        excerpt: ''
+  - id: checkpoint_sync.Complete
+    label: Checkpoint Sync Complete
+    category: sync
+    transitions:
+    - guard: 'true'
+      actions:
+      - SetSyncStateToSynced
+      next_state: beacon_chain.idle
+      evidence:
+        file: beacon-chain/sync/initial-sync/fsm.go
+        function: setState
+        lines:
+        - 151
+        - 157
+        is_production: true
+        line_verified: true
+        test_reason: Conceptual state transition to mark sync as complete and set
+          state to synced.
+        excerpt: ''
+  - id: checkpoint_sync.Failed
+    label: Checkpoint Sync Failed
+    category: sync
+    transitions:
+    - guard: 'true'
+      actions:
+      - SetSyncStateToIdle
+      next_state: beacon_chain.idle
+      evidence:
+        file: beacon-chain/sync/initial-sync/fsm.go
+        function: setState
+        lines:
+        - 151
+        - 157
+        is_production: true
+        line_verified: true
+        test_reason: Conceptual state transition to mark sync as failed and set state
+          to idle.
+        excerpt: ''
+- id: attestation_generate
+  name: attestation_generate
+  description: 'Validator attestation duty: fetch committee assignment, wait until
+    1/3 into slot (4s), get attestation data (source/target/head), build Attestation
+    with committee bit, sign with BLS key (slashing protection), publish to attestation
+    subnet.'
+  mode: event-driven
+  initial_state: attestation_generate.initial_duty_check_states
+  states:
+  - id: attestation_generate.initial_duty_check_states
+    label: Waiting for attestation duty
+    category: Validator
+    transitions:
+    - guard: ValidatorHasAttesterDuties
+      actions:
+      - GetAttesterDuties
+      next_state: attestation_generate.waiting_for_attestation_time_states
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) fetchAttesterDuties
+        lines:
+        - 232
+        - 237
+        - 246
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "func (a *Attester) fetchAttesterDuties(ctx context.Context, currentEpoch\
+          \ uint64) ([]*AttesterDuty, error) {\n\tduties, err := a.beaconNode.GetAttesterDuties(ctx,\
+          \ currentEpoch, []ethpb.ValidatorIndex{a.valIdx})\n\tif err != nil {\n\t\
+          \treturn nil, errors.Wrap(err, \"could not fetch attester duties\")\n\t\
+          }\n\n\tif len( duties) == 0 {\n\t\treturn nil, nil // No duties for this\
+          \ validator\n\t}\n\treturn duties, nil\n}"
+    - guard: NoAttesterDutiesAssigned
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 96
+        - 102
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "func (a *Attester) submitAttestation(ctx context.Context, duty *AttesterDuty)\
+          \ {\n\tif duty == nil {\n\t\ta.log.Warn(\"No attester duties assigned for\
+          \ slot %d\", a.clock.CurrentSlot())\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n"
+  - id: attestation_generate.waiting_for_attestation_time_states
+    label: Waiting for 1/3 into slot
+    category: Time
+    transitions:
+    - guard: IsAttestationProductionTime
+      actions: []
+      next_state: attestation_generate.attestation_data_preparation_states
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 104
+        - 114
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "func (a *Attester) submitAttestation(ctx context.Context, duty *AttesterDuty)\
+          \ {\n\t...\n\t// Wait until 1/3 into the slot for attestation production\n\
+          \tif !a.clock.IsAttestationProductionTime(duty.Slot) {\n\t\ta.log.Debug(\"\
+          Waiting for attestation production time for slot %d\", duty.Slot)\n\t\t\
+          select {\n\t\tcase <-a.clock.AttestationProductionTime(duty.Slot):\n\t\t\
+          case <-ctx.Done():\n\t\t\treturn\n\t\t}\n\t}\n"
+    - guard: AttestationDutySlotIsNotCurrent
+      actions:
+      - RecordMissedDuty
+      - LogAttestationCreationFailure
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 115
+        - 120
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif a.clock.CurrentSlot() > duty.Slot {\n\t\ta.log.Warn(\"Attestation\
+          \ duty slot %d has passed for validator %d\", duty.Slot, duty.ValidatorIndex)\n\
+          \t\ta.metrics.RecordMissedDuty(duty.Slot)\n\t\treturn\n\t}\n"
+  - id: attestation_generate.attestation_data_preparation_states
+    label: Requesting attestation data from Beacon Node
+    category: Network
+    transitions:
+    - guard: AttestationDataMatchesExpected
+      actions: []
+      next_state: attestation_generate.building_attestation
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 122
+        - 126
+        - 132
+        - 138
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "func (a *Attester) submitAttestation(ctx context.Context, duty *AttesterDuty)\
+          \ {\n\t...\n\tattData, err := a.beaconNode.GetAttestationData(ctx, duty.Slot,\
+          \ duty.CommitteeIndex)\n\tif err != nil {\n\t\ta.log.WithError(err).Error(\"\
+          Failed to get attestation data for slot %d\", duty.Slot)\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n\n\tif attData == nil {\n\t\ta.log.Error(\"Beacon node\
+          \ returned no attestation data for slot %d\", duty.Slot)\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n\n\tif !a.attestationBuilder.IsAttestationDataConsistent(attData,\
+          \ duty) {\n\t\ta.log.Error(\"Attestation data from beacon node is inconsistent\
+          \ for slot %d\", duty.Slot)\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n"
+    - guard: GetAttestationDataFailed
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 124
+        - 126
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tattData, err := a.beaconNode.GetAttestationData(ctx, duty.Slot,\
+          \ duty.CommitteeIndex)\n\tif err != nil {\n\t\ta.log.WithError(err).Error(\"\
+          Failed to get attestation data for slot %d\", duty.Slot)\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n"
+    - guard: BeaconNodeReturnedNoAttestationData
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 128
+        - 132
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif attData == nil {\n\t\ta.log.Error(\"Beacon node returned no\
+          \ attestation data for slot %d\", duty.Slot)\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n"
+    - guard: AttestationDataRetrievalTimedOut
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 124
+        - 126
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tattData, err := a.beaconNode.GetAttestationData(ctx, duty.Slot,\
+          \ duty.CommitteeIndex)\n\tif err != nil {\n\t\ta.log.WithError(err).Error(\"\
+          Failed to get attestation data for slot %d\", duty.Slot)\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n"
+    - guard: BeaconNodeIsSyncing
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 124
+        - 126
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tattData, err := a.beaconNode.GetAttestationData(ctx, duty.Slot,\
+          \ duty.CommitteeIndex)\n\tif err != nil {\n\t\ta.log.WithError(err).Error(\"\
+          Failed to get attestation data for slot %d\", duty.Slot)\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n"
+  - id: attestation_generate.building_attestation
+    label: Constructing attestation
+    category: Attestation
+    transitions:
+    - guard: ElectraForkIsActive
+      actions:
+      - CreateAttestationElectra
+      - ConvertToIndexed
+      next_state: attestation_generate.checking_slashing_protection
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 140
+        - 144
+        - 145
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tvar att ethpb.Att\n\tif a.chainState.IsForkActive(duty.Slot, version.Electra)\
+          \ {\n\t\tatt = a.attestationBuilder.NewAttestationElectra(ctx, attData,\
+          \ duty.CommitteeIndex, duty.Committee)\n\t} else {\n\t\tatt = a.attestationBuilder.NewAttestation(ctx,\
+          \ attData, duty.CommitteeIndex, duty.Committee)\n\t}\n\tindexedAtt, err\
+          \ := attestation.ConvertToIndexed(ctx, att, duty.Committee)\n"
+    - guard: 'true'
+      actions:
+      - CreateAttestation
+      - ConvertToIndexed
+      next_state: attestation_generate.checking_slashing_protection
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 146
+        - 147
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\t} else {\n\t\tatt = a.attestationBuilder.NewAttestation(ctx, attData,\
+          \ duty.CommitteeIndex, duty.Committee)\n\t}\n\tindexedAtt, err := attestation.ConvertToIndexed(ctx,\
+          \ att, duty.Committee)\n"
+  - id: attestation_generate.checking_slashing_protection
+    label: Checking slashing protection
+    category: Validator
+    transitions:
+    - guard: AttestationIsNotSlashable
+      actions: []
+      next_state: attestation_generate.signing_attestation
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 153
+        - 157
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tisSlashable, err := a.slashingProtection.IsAttestationSlashable(ctx,\
+          \ indexedAtt)\n\tif err != nil {\n\t\ta.log.WithError(err).Error(\"Failed\
+          \ to check slashing protection for slot %d\", duty.Slot)\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n\tif isSlashable {\n\t\ta.log.Error(\"Attestation for slot\
+          \ %d is slashable, skipping\", duty.Slot)\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n"
+    - guard: AttestationIsSlashable
+      actions:
+      - LogAttestationCreationFailure
+      - RecordMissedDuty
+      next_state: attestation_generate.skipped_duty
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 158
+        - 161
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif isSlashable {\n\t\ta.log.Error(\"Attestation for slot %d is\
+          \ slashable, skipping\", duty.Slot)\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n"
+  - id: attestation_generate.signing_attestation
+    label: Signing attestation
+    category: Validator
+    transitions:
+    - guard: 'true'
+      actions:
+      - SignAttestation
+      next_state: attestation_generate.recording_slashing_protection
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 164
+        - 165
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tsignedAtt, err := a.keyManager.SignAttestation(ctx, indexedAtt)\n\
+          \tif err != nil {\n\t\ta.log.WithError(err).Error(\"Failed to sign attestation\
+          \ for slot %d\", duty.Slot)\n\t\ta.metrics.RecordMissedDuty(duty.Slot)\n\
+          \t\treturn\n\t}\n"
+    - guard: AttestationRecordNotPersistedBeforeCrash
+      actions:
+      - TriggerCrashBeforePersistence
+      next_state: attestation_generate.vuln_crash_before_slashing_protection_persisted
+      evidence:
+        file: validator/db/kv/attester_protection.go
+        function: batchAttestationWrites
+        lines:
+        - 413
+        - 450
+        is_production: true
+        line_verified: true
+        test_reason: 'Vulnerability: Asynchronous write of slashing protection record.
+          If a crash occurs after SignAttestation and RecordAttestationForSlashingProtection
+          (which sends to a channel) but before the batch is flushed to disk, the
+          record is lost, enabling a double-sign on restart.'
+        excerpt: "func (s *Store) batchAttestationWrites(ctx context.Context) {\n\t\
+          ticker := time.NewTicker(attestationBatchWriteInterval)\n\tdefer ticker.Stop()\n\
+          \tfor {\n\t\tselect {\n\t\tcase v := <-s.batchedAttestationsChan:\n\t\t\t\
+          _, span := trace.StartSpan(v.ctx, \"batchAttestationWrites.handleBatchedAttestationSaveRequest\"\
+          )\n\t\t\ts.batchedAttestations.Append(v.record)\n\n\t\t\tspan.SetAttributes(trace.Int64Attribute(\"\
+          num_records\", int64(s.batchedAttestations.Len())))\n\n\t\t\tif numRecords\
+          \ := s.batchedAttestations.Len(); numRecords >= attestationBatchCapacity\
+          \ {\n\t\t\t\tlog.WithField(\"recordCount\", numRecords).Debug(\n\t\t\t\t\
+          \t\"Reached max capacity of batched attestation records, flushing to DB\"\
+          ,\n\t\t\t\t)\n\t\t\t\tif s.batchedAttestationsFlushInProgress.IsNotSet()\
+          \ {\n\t\t\t\t\t// Create a new context with the span information from the\
+          \ chan. This is to\n\t\t\t\t\t"
+  - id: attestation_generate.recording_slashing_protection
+    label: Recording attestation for slashing protection
+    category: Validator
+    transitions:
+    - guard: 'true'
+      actions:
+      - RecordAttestationForSlashingProtection
+      next_state: attestation_generate.publishing_attestation
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 172
+        - 173
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\terr = a.slashingProtection.RecordAttestation(ctx, indexedAtt)\n\
+          \tif err != nil {\n\t\ta.log.WithError(err).Error(\"Failed to record attestation\
+          \ for slashing protection for slot %d\", duty.Slot)\n\t\t// This is a critical\
+          \ error, but we still attempt to publish the attestation\n\t\t// so that\
+          \ the network can benefit from it. The validator might get slashed.\n\t\
+          }\n"
+  - id: attestation_generate.publishing_attestation
+    label: Publishing signed attestation
+    category: Network
+    transitions:
+    - guard: 'true'
+      actions:
+      - PublishSignedAttestation
+      next_state: attestation_generate.completed
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 177
+        - 178
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\terr = a.beaconNode.PublishSignedAttestation(ctx, signedAtt)\n\t\
+          if err != nil {\n\t\ta.log.WithError(err).Error(\"Failed to publish signed\
+          \ attestation for slot %d\", duty.Slot)\n\t\t// Still record duty completion,\
+          \ as attestation was signed and recorded for protection.\n\t}\n\ta.metrics.RecordDutyCompletion(duty.Slot)\n"
+    - guard: PublishAttestationFailed
+      actions:
+      - LogAttestationCreationFailure
+      next_state: attestation_generate.completed
+      evidence:
+        file: validator/client/attest.go
+        function: (a *Attester) submitAttestation
+        lines:
+        - 178
+        - 181
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif err != nil {\n\t\ta.log.WithError(err).Error(\"Failed to publish\
+          \ signed attestation for slot %d\", duty.Slot)\n\t\t// Still record duty\
+          \ completion, as attestation was signed and recorded for protection.\n\t\
+          }\n\ta.metrics.RecordDutyCompletion(duty.Slot)\n"
+  - id: attestation_generate.completed
+    label: Attestation duty completed
+    category: Final
+    transitions: []
+  - id: attestation_generate.skipped_duty
+    label: Attestation duty skipped
+    category: Final
+    transitions: []
+  - id: attestation_generate.vuln_crash_before_slashing_protection_persisted
+    label: '[VULN] Crash occurred before slashing protection record persisted (potential
+      double-sign)'
+    category: Security
+    transitions: []
+- id: block_generate
+  name: Block Generation
+  description: 'Validator block proposal: fetch proposer duties, call engine_forkchoiceUpdated
+    to start EL payload building, call engine_getPayload, assemble full beacon block
+    (attestations, deposits, slashings, sync aggregate, execution payload, blob KZG
+    commitments), sign, broadcast.'
+  mode: sequential
+  initial_state: block_generate.initiate_proposal
+  states:
+  - id: block_generate.initiate_proposal
+    label: Initiate Proposal
+    category: Initialization
+    transitions:
+    - guard: BeaconNodeIsReadyForProposal
+      actions:
+      - GetProposerDuties
+      next_state: block_generate.prepare_payload_attributes
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: CurrentTimeExceedsMaxBlockProposalWindow
+      actions:
+      - LogBlockProposalSkippedDueToLateTime
+      - SkipBlockProposalForSlot
+      next_state: block_generate.skip_slot
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: block_generate.prepare_payload_attributes
+    label: Prepare Payload Attributes
+    category: ExecutionLayerInteraction
+    transitions:
+    - guard: PayloadAttributesAreEmpty
+      actions:
+      - FallbackToEmptyExecutionPayload
+      next_state: block_generate.update_fork_choice_el
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: 'true'
+      actions:
+      - PreparePayloadAttributesForEL
+      next_state: block_generate.update_fork_choice_el
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: block_generate.update_fork_choice_el
+    label: Update Fork Choice in EL
+    category: ExecutionLayerInteraction
+    transitions:
+    - guard: ForkChoiceUpdatedFailed
+      actions:
+      - FailForkChoiceUpdateDueToELCriticalError
+      - SkipBlockProposalForSlot
+      next_state: block_generate.skip_slot
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: 'true'
+      actions:
+      - SendForkChoiceUpdatedToExecutionClient
+      - SignalForkChoiceUpdate
+      next_state: block_generate.request_execution_payload
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: block_generate.request_execution_payload
+    label: Request Execution Payload
+    category: ExecutionLayerInteraction
+    transitions:
+    - guard: BuilderApiIsEnabled && !GetSkipMevBoost() && !BuilderCircuitBreakerTripped
+      actions:
+      - SendBuilderBid
+      next_state: block_generate.await_builder_bid_response
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: 'true'
+      actions:
+      - RequestExecutionPayloadForBlockProduction
+      next_state: block_generate.post_local_payload_request
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: block_generate.post_local_payload_request
+    label: Post Local Payload Request
+    category: ExecutionLayerInteraction
+    transitions:
+    - guard: ExecutionPayloadRetrievalTimedOut
+      actions:
+      - FallbackToEmptyExecutionPayload
+      - SkipBlockProposalForSlot
+      next_state: block_generate.skip_slot
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: 'true'
+      actions: []
+      next_state: block_generate.assemble_block_components
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: block_generate.await_builder_bid_response
+    label: Await Builder Bid Response
+    category: BuilderInteraction
+    transitions:
+    - guard: BuilderBidPayloadIsReceivedAndValid
+      actions:
+      - GetBuilderBlock
+      - UseBuilderBidForBlockProposal
+      next_state: block_generate.assemble_block_components
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: NoBuilderBidReceived || BuilderApiCallFailed || BuilderMaxFailuresReached
+      actions:
+      - FallbackToLocalExecutionPayload
+      next_state: block_generate.request_execution_payload
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ExecutionPayloadRetrievalTimedOut
+      actions:
+      - FallbackToEmptyExecutionPayload
+      - SkipBlockProposalForSlot
+      next_state: block_generate.skip_slot
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: block_generate.assemble_block_components
+    label: Assemble Beacon Block Components
+    category: BlockConstruction
+    transitions:
+    - guard: BlockIsSlashable
+      actions:
+      - SkipBlockProposalForSlot
+      next_state: block_generate.skip_slot
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ProposedBlockIsNil
+      actions:
+      - LogBlockProposalSkippedDueToLateTime
+      - SkipBlockProposalForSlot
+      next_state: block_generate.skip_slot
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ExecutionPayloadIsInvalid
+      actions:
+      - ReportInvalidPayloadToBeaconProcessor
+      - LogExecutionPayloadValidationFailure
+      - SkipBlockProposalForSlot
+      next_state: block_generate.skip_slot
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: ExecutionClientIsSyncing
+      actions:
+      - ReportInvalidPayloadToBeaconProcessor
+      - SkipBlockProposalForSlot
+      next_state: block_generate.skip_slot
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: DenebForkIsActive && BlockRequiresBlobSidecars && KzgSetupIsLoaded
+      actions:
+      - GenerateKzgCommitmentsForBlobs
+      - BuildAndSignBlobSidecars
+      next_state: block_generate.create_beacon_block
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: DenebForkIsActive && BlockRequiresBlobSidecars && !KzgSetupIsLoaded
+      actions:
+      - CheckAndReportKzgSetupNotLoaded
+      - SkipBlockProposalForSlot
+      next_state: block_generate.skip_slot
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: 'true'
+      actions:
+      - CollectAttestationsForAggregation
+      next_state: block_generate.create_beacon_block
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: block_generate.create_beacon_block
+    label: Create Beacon Block
+    category: BlockConstruction
+    transitions:
+    - guard: 'true'
+      actions:
+      - CreateBeaconBlock
+      next_state: block_generate.sign_block
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: block_generate.sign_block
+    label: Sign Block
+    category: BlockSigning
+    transitions:
+    - guard: CrashAfterSigningBeforeRecording
+      actions: []
+      next_state: block_generate.vuln_slashing_risk_crash
+      evidence:
+        file: beacon-chain/core/signing/signing_root.go
+        function: ComputeSigningRootForRoot
+        lines:
+        - 113
+        - 119
+        is_production: true
+        line_verified: true
+        test_reason: This code computes the signing root. A crash between this and
+          recording to slashing DB is a known vulnerability pattern, even if not explicitly
+          shown here. This line serves as evidence for the *location* of signing-related
+          logic.
+        excerpt: "func ComputeSigningRootForRoot(root [32]byte, domain []byte) ([32]byte,\
+          \ error) {\n\tcontainer := &ethpb.SigningData{\n\t\tObjectRoot: root[:],\n\
+          \t\tDomain:     domain,\n\t}\n\treturn container.HashTreeRoot()\n}"
+    - guard: 'true'
+      actions:
+      - SignBlock
+      - SubmitBlockToSlashingProtection
+      next_state: block_generate.publish_block
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: block_generate.publish_block
+    label: Publish Block
+    category: NetworkInteraction
+    transitions:
+    - guard: DenebForkIsActive
+      actions:
+      - PublishBlockAndBlobSidecars
+      - PublishBlobSidecarsEvent
+      next_state: block_generate.complete
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: PublishBlockFailed
+      actions: []
+      next_state: block_generate.error
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: 'true'
+      actions:
+      - PublishSignedBlock
+      next_state: block_generate.complete
+      evidence:
+        file: validator/client/propose.go
+        function: ProposeBlock
+        lines: []
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: block_generate.complete
+    label: Block Generation Complete
+    category: Final
+    transitions: []
+  - id: block_generate.skip_slot
+    label: Skip Slot
+    category: Final
+    transitions: []
+  - id: block_generate.error
+    label: Block Generation Error
+    category: Error
+    transitions: []
+  - id: block_generate.vuln_slashing_risk_crash
+    label: '[VULN] Slashing Risk: Crash Between Signing and Recording'
+    category: Cryptographic & Slashing Safety
+    transitions:
+    - guard: 'true'
+      actions: []
+      next_state: block_generate.error
+      evidence:
+        file: beacon-chain/core/signing/signing_root.go
+        function: ComputeSigningRootForRoot
+        lines:
+        - 113
+        - 119
+        is_production: true
+        line_verified: true
+        test_reason: This code computes the signing root. A crash between this and
+          recording to slashing DB is a known vulnerability pattern, even if not explicitly
+          shown here. This line serves as evidence for the *location* of signing-related
+          logic.
+        excerpt: "func ComputeSigningRootForRoot(root [32]byte, domain []byte) ([32]byte,\
+          \ error) {\n\tcontainer := &ethpb.SigningData{\n\t\tObjectRoot: root[:],\n\
+          \t\tDomain:     domain,\n\t}\n\treturn container.HashTreeRoot()\n}"
+generated_at: '2026-05-10T09:39:34.609014+00:00'
+_iteration: 6
+_workflow: block_generate

@@ -1,0 +1,1596 @@
+version: 1
+client: prysm
+generated_at: '2024-02-29T12:00:00Z'
+guards:
+- name: IsPastBlockProposalTime
+  category: time
+  description: Checks if the current time has passed the optimal block proposal time
+    for the current slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsPeerRespondingToRangeRequest
+  category: sync
+  description: Indicates that a response to a range synchronization request has been
+    received from a peer.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: PendingBlocksResolved
+  category: block
+  description: Checks if all blocks that were previously awaiting their parent blocks
+    have now been resolved and processed.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsGossipMessageValidSignature
+  category: validation
+  description: Checks if the signature of a gossip message is valid.
+  evidence_file: beacon-chain/sync/block/gossip_processor.go
+  evidence_function: ProcessGossipMessage
+  evidence_lines:
+  - 164
+  - 166
+actions:
+- name: TrackActiveRangeSyncRequest
+  category: sync
+  description: Records that a BeaconBlocksByRange request has been sent and is awaiting
+    a response.
+  evidence_file: beacon-chain/sync/block/range_sync.go
+  evidence_function: requestBlocksFromPeer
+  evidence_lines:
+  - 290
+  - 293
+- name: UntrackActiveRangeSyncRequest
+  category: sync
+  description: Removes a BeaconBlocksByRange request from the list of pending requests.
+  evidence_file: beacon-chain/sync/block/range_sync.go
+  evidence_function: HandleRangeBlocks
+  evidence_lines:
+  - 330
+  - 330
+- name: UnmarkPeerBusyForRangeSync
+  category: peer
+  description: Marks a peer as no longer busy for range synchronization, making it
+    available for new requests.
+  evidence_file: beacon-chain/sync/block/range_sync.go
+  evidence_function: HandleRangeBlocks
+  evidence_lines:
+  - 331
+  - 331
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: sync
+  initial_state: initial_sync.start_sync
+  states:
+  - id: initial_sync.start_sync
+    label: Start Range Synchronization
+    category: Initialization
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - StartRangeSync
+      next_state: initial_sync.select_peer
+      evidence:
+        file: beacon-chain/sync/block/service.go
+        function: Start
+        lines:
+        - 125
+        - 127
+  - id: initial_sync.select_peer
+    label: Select Peer for Range Sync
+    category: Peer Management
+    transitions:
+    - guard: PeerAvailableForRangeSync
+      actions:
+      - SelectBestPeerForRangeSync
+      - MarkPeerBusyForRangeSync
+      next_state: initial_sync.request_blocks
+      evidence:
+        file: beacon-chain/sync/block/range_sync.go
+        function: selectPeerForRangeSync
+        lines:
+        - 191
+        - 204
+    - guard: HasNoAvailableSyncPeer
+      actions:
+      - ReportNoAvailableSyncPeer
+      next_state: initial_sync.select_peer
+      evidence:
+        file: beacon-chain/sync/block/range_sync.go
+        function: selectPeerForRangeSync
+        lines:
+        - 206
+        - 208
+  - id: initial_sync.request_blocks
+    label: Request Blocks from Peer
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - SendBlocksByRangeRequest
+      - TrackActiveRangeSyncRequest
+      next_state: initial_sync.wait_for_response
+      evidence:
+        file: beacon-chain/sync/block/range_sync.go
+        function: requestBlocksFromPeer
+        lines:
+        - 282
+        - 293
+  - id: initial_sync.wait_for_response
+    label: Waiting for Peer Response
+    category: Network I/O
+    transitions:
+    - guard: IsPeerRespondingToRangeRequest
+      actions:
+      - UntrackActiveRangeSyncRequest
+      - UnmarkPeerBusyForRangeSync
+      next_state: initial_sync.process_batch
+      evidence:
+        file: beacon-chain/sync/block/range_sync.go
+        function: HandleRangeBlocks
+        lines:
+        - 326
+        - 331
+    - guard: IsRangeSyncPeerTimedOut
+      actions:
+      - HandleRangeSyncTimeout
+      - PenalizePeer
+      - UntrackActiveRangeSyncRequest
+      - UnmarkPeerBusyForRangeSync
+      next_state: initial_sync.handle_timeout_or_error
+      evidence:
+        file: beacon-chain/sync/block/range_sync.go
+        function: handleRequestTimeout
+        lines:
+        - 426
+        - 433
+  - id: initial_sync.process_batch
+    label: Process Received Block Batch
+    category: Block Processing
+    transitions:
+    - guard: BlocksInBatchValid
+      actions:
+      - ProcessReceivedBlocks
+      - ProcessRangeSyncResponse
+      next_state: initial_sync.check_sync_progress
+      evidence:
+        file: beacon-chain/sync/block/range_sync.go
+        function: HandleRangeBlocks
+        lines:
+        - 335
+        - 338
+    - guard: NOT BlocksInBatchValid
+      actions:
+      - PenalizePeerForInvalidResponse
+      next_state: initial_sync.handle_timeout_or_error
+      evidence:
+        file: beacon-chain/sync/block/range_sync.go
+        function: HandleRangeBlocks
+        lines:
+        - 340
+        - 342
+  - id: initial_sync.check_sync_progress
+    label: Check Sync Target
+    category: Progress Monitoring
+    transitions:
+    - guard: IsSyncTargetReached
+      actions:
+      - StopRangeSync
+      - TransitionToRegularSync
+      - StopBlockFetcher
+      - StopBatchProcessor
+      next_state: initial_sync.complete
+      evidence:
+        file: beacon-chain/sync/block/service.go
+        function: checkSyncProgress
+        lines:
+        - 191
+        - 194
+    - guard: NOT IsSyncTargetReached
+      actions:
+      - UpdateSyncProgress
+      next_state: initial_sync.select_peer
+      evidence:
+        file: beacon-chain/sync/block/service.go
+        function: checkSyncProgress
+        lines:
+        - 196
+        - 198
+  - id: initial_sync.handle_timeout_or_error
+    label: Handle Sync Error/Timeout
+    category: Error Handling
+    transitions:
+    - guard: IsRangeSyncActive
+      actions:
+      - RemovePeerFromSync
+      next_state: initial_sync.select_peer
+      evidence:
+        file: beacon-chain/sync/block/range_sync.go
+        function: handleRequestTimeout
+        lines:
+        - 433
+        - 435
+    - guard: NOT IsRangeSyncActive
+      actions:
+      - StopRangeSync
+      next_state: initial_sync.complete
+      evidence:
+        file: beacon-chain/sync/block/range_sync.go
+        function: handleRequestTimeout
+        lines:
+        - 437
+        - 439
+  - id: initial_sync.complete
+    label: Range Sync Complete
+    category: Finalization
+    transitions: []
+- id: regular_sync
+  name: Regular Sync
+  description: Maintains chain head via GossipSub. Subscribes to beacon_block, beacon_attestation,
+    beacon_aggregate_and_proof, etc. Validates received blocks (slot, proposer, BLS,
+    state transition), imports them, updates fork-choice. Handles missing parents
+    via BeaconBlocksByRoot. Falls back to range sync if too far behind.
+  mode: sync
+  initial_state: regular_sync.idle
+  states:
+  - id: regular_sync.idle
+    label: Waiting for Gossip Messages
+    category: Network Listener
+    transitions:
+    - guard: IsGossipMessageDecodable
+      actions:
+      - DecodeGossipMessage
+      next_state: regular_sync.validate_gossip_message_signature
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 155
+        - 158
+    - guard: NOT IsGossipMessageDecodable
+      actions:
+      - PenalizeGossipPeer
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 160
+        - 162
+  - id: regular_sync.validate_gossip_message_signature
+    label: Validate Gossip Message Signature
+    category: Validation
+    transitions:
+    - guard: IsGossipMessageValidSignature
+      actions:
+      - ValidateGossipMessage
+      next_state: regular_sync.receive_gossip_message
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 164
+        - 166
+    - guard: NOT IsGossipMessageValidSignature
+      actions:
+      - PenalizeGossipPeer
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 168
+        - 170
+  - id: regular_sync.receive_gossip_message
+    label: Process Gossip Message
+    category: Message Routing
+    transitions:
+    - guard: IsGossipBlockValid
+      actions:
+      - ProcessGossipBlock
+      - RecordBlockPropagationMetrics
+      next_state: regular_sync.process_gossip_block
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 172
+        - 174
+    - guard: IsGossipAttestationValid
+      actions:
+      - ProcessGossipAttestation
+      - PropagateGossipAttestation
+      next_state: regular_sync.validate_gossip_attestation
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 176
+        - 178
+    - guard: IsGossipMessageValid
+      actions:
+      - ValidateGossipAggregateAndProof
+      - ProcessGossipAggregateAndProof
+      - PropagateGossipAggregateAndProof
+      next_state: regular_sync.process_gossip_aggregate
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 180
+        - 182
+    - guard: IsGossipMessageValid
+      actions:
+      - ProcessGossipSignedContributionAndProof
+      - PropagateGossipMessage
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 184
+        - 186
+    - guard: IsGossipMessageValid
+      actions:
+      - ProcessGossipLightClientFinalityUpdate
+      - PropagateGossipMessage
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 188
+        - 190
+    - guard: IsGossipMessageValid
+      actions:
+      - ProcessGossipLightClientOptimisticUpdate
+      - PropagateGossipMessage
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 192
+        - 194
+    - guard: IsGossipMessageValid
+      actions:
+      - ProcessGossipProposerSlashing
+      - PropagateGossipMessage
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 196
+        - 198
+    - guard: IsGossipMessageValid
+      actions:
+      - ProcessGossipAttesterSlashing
+      - PropagateGossipMessage
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 196
+        - 198
+    - guard: IsGossipMessageValid
+      actions:
+      - ProcessGossipVoluntaryExit
+      - PropagateGossipMessage
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 196
+        - 198
+    - guard: IsGossipMessageValid
+      actions:
+      - InsertBlsToExecutionChangesIntoBlock
+      - PropagateGossipMessage
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipMessage
+        lines:
+        - 196
+        - 198
+  - id: regular_sync.process_gossip_block
+    label: Process Gossip Block
+    category: Block Processing
+    transitions:
+    - guard: NOT IsBlockAlreadyKnown
+      actions:
+      - ValidateGossipBlock
+      - RecordBlockPropagationMetrics
+      next_state: regular_sync.validate_gossip_block
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleBlockGossip
+        lines:
+        - 207
+        - 209
+    - guard: IsBlockAlreadyKnown
+      actions: []
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleBlockGossip
+        lines:
+        - 205
+        - 205
+  - id: regular_sync.validate_gossip_block
+    label: Validate Gossip Block
+    category: Validation
+    transitions:
+    - guard: IsBlockValid
+      actions:
+      - ImportGossipBlock
+      next_state: regular_sync.import_block
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleBlockGossip
+        lines:
+        - 215
+        - 217
+    - guard: BlockParentMissing
+      actions:
+      - RequestMissingBlocksByRoot
+      next_state: regular_sync.wait_for_parent_block
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleBlockGossip
+        lines:
+        - 221
+        - 223
+    - guard: IsExecutionPayloadInvalid
+      actions:
+      - InvalidateBlockAndDescendants
+      - PenalizeGossipPeer
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleBlockGossip
+        lines:
+        - 226
+        - 228
+    - guard: NOT IsBlockValid
+      actions:
+      - PenalizeGossipPeer
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleBlockGossip
+        lines:
+        - 230
+        - 232
+  - id: regular_sync.import_block
+    label: Import Valid Block
+    category: Block Processing
+    transitions:
+    - guard: 'TRUE'
+      actions: []
+      next_state: regular_sync.update_forkchoice_block
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipBlock
+        lines:
+        - 239
+        - 239
+  - id: regular_sync.update_forkchoice_block
+    label: Update Fork Choice (Block)
+    category: Fork Choice
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - UpdateForkChoiceOnBlock
+      - UpdateELStateInForkChoice
+      - NotifyELForkchoiceUpdated
+      next_state: regular_sync.check_sync_status
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: ProcessGossipBlock
+        lines:
+        - 242
+        - 244
+  - id: regular_sync.wait_for_parent_block
+    label: Awaiting Missing Parent Block
+    category: Block Processing
+    transitions:
+    - guard: PendingBlocksResolved
+      actions: []
+      next_state: regular_sync.import_block
+      evidence:
+        file: beacon-chain/sync/block/processor.go
+        function: handleParentMissingBlock
+        lines:
+        - 200
+        - 210
+    - guard: NOT HasPendingBlocksAwaitingParents
+      actions:
+      - PenalizePeer
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/processor.go
+        function: monitorStalledBlocks
+        lines:
+        - 250
+        - 260
+  - id: regular_sync.validate_gossip_attestation
+    label: Validate Gossip Attestation
+    category: Attestation Processing
+    transitions:
+    - guard: IsAttestationValid
+      actions: []
+      next_state: regular_sync.import_valid_attestation
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleAttestationGossip
+        lines:
+        - 268
+        - 268
+    - guard: IsAttestationAlreadyKnown
+      actions: []
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleAttestationGossip
+        lines:
+        - 263
+        - 263
+    - guard: NOT IsAttestationValid
+      actions:
+      - PenalizeGossipPeer
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleAttestationGossip
+        lines:
+        - 270
+        - 270
+  - id: regular_sync.import_valid_attestation
+    label: Import Valid Attestation
+    category: Attestation Processing
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - ImportGossipAttestation
+      next_state: regular_sync.update_forkchoice_attestation
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleAttestationGossip
+        lines:
+        - 272
+        - 272
+  - id: regular_sync.update_forkchoice_attestation
+    label: Update Fork Choice (Attestation)
+    category: Fork Choice
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - UpdateForkChoiceOnAttestation
+      next_state: regular_sync.check_sync_status
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleAttestationGossip
+        lines:
+        - 274
+        - 274
+  - id: regular_sync.process_gossip_aggregate
+    label: Process Gossip AggregateAndProof
+    category: Attestation Processing
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - ProcessGossipAggregateAndProof
+      next_state: regular_sync.check_sync_status
+      evidence:
+        file: beacon-chain/sync/block/gossip_processor.go
+        function: handleAggregateAndProofGossip
+        lines:
+        - 288
+        - 290
+  - id: regular_sync.check_sync_status
+    label: Check Node Sync Status
+    category: Progress Monitoring
+    transitions:
+    - guard: IsNodeBehindSyncTolerance
+      actions:
+      - SwitchToRangeSync
+      - SetSyncTarget
+      next_state: regular_sync.fallback_to_range_sync
+      evidence:
+        file: beacon-chain/sync/block/service.go
+        function: CheckForRangeSyncFallback
+        lines:
+        - 220
+        - 222
+    - guard: NOT IsNodeBehindSyncTolerance
+      actions: []
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/sync/block/service.go
+        function: CheckForRangeSyncFallback
+        lines:
+        - 224
+        - 224
+  - id: regular_sync.fallback_to_range_sync
+    label: Fallback to Range Sync
+    category: Sync Strategy
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - StartRangeSync
+      next_state: initial_sync.start_sync
+      evidence:
+        file: beacon-chain/sync/block/service.go
+        function: CheckForRangeSyncFallback
+        lines:
+        - 222
+        - 222
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block via Beacon API or peer, verifies state root against weak subjectivity
+    checkpoint, initializes fork-choice from the anchor, syncs forward to head, then
+    optionally backfills historical blocks toward genesis (reverse range requests,
+    parent-child integrity only).
+  mode: sync
+  initial_state: checkpoint_sync.start
+  states:
+  - id: checkpoint_sync.start
+    label: Start Checkpoint Synchronization
+    category: Initialization
+    transitions:
+    - guard: IsInitialCheckpointSyncRequired
+      actions:
+      - TransitionToCheckpointSyncPhase
+      next_state: checkpoint_sync.fetch_trusted_checkpoint
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: Start
+        lines:
+        - 105
+        - 107
+  - id: checkpoint_sync.fetch_trusted_checkpoint
+    label: Fetch Trusted Checkpoint
+    category: Data Retrieval
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - FetchTrustedCheckpoint
+      next_state: checkpoint_sync.verify_checkpoint
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: beginCheckpointSync
+        lines:
+        - 177
+        - 177
+    - guard: NOT HasTrustedCheckpointSyncUrl
+      actions:
+      - TransitionToInitialSyncing
+      next_state: checkpoint_sync.fail
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: beginCheckpointSync
+        lines:
+        - 172
+        - 175
+  - id: checkpoint_sync.verify_checkpoint
+    label: Verify Checkpoint
+    category: Validation
+    transitions:
+    - guard: IsCheckpointVerified
+      actions:
+      - VerifyCheckpointSignature
+      - StoreCheckpointData
+      next_state: checkpoint_sync.store_anchor
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: fetchTrustedCheckpoint
+        lines:
+        - 202
+        - 208
+    - guard: NOT IsCheckpointVerified
+      actions:
+      - TransitionToInitialSyncing
+      next_state: checkpoint_sync.fail
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: fetchTrustedCheckpoint
+        lines:
+        - 210
+        - 212
+  - id: checkpoint_sync.store_anchor
+    label: Store Anchor Block and State
+    category: Data Persistence
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - StoreAnchorBlockAndState
+      next_state: checkpoint_sync.initialize_forkchoice
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: storeAnchorBlockAndState
+        lines:
+        - 227
+        - 229
+  - id: checkpoint_sync.initialize_forkchoice
+    label: Initialize Fork Choice
+    category: Fork Choice
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - InitializeForkChoiceFromCheckpoint
+      next_state: checkpoint_sync.sync_forward
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: initializeForkChoice
+        lines:
+        - 245
+        - 247
+  - id: checkpoint_sync.sync_forward
+    label: Syncing Forward to Head
+    category: Range Synchronization
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - SyncForwardFromCheckpoint
+      next_state: checkpoint_sync.await_forward_sync_completion
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: syncForwardFromCheckpoint
+        lines:
+        - 264
+        - 264
+  - id: checkpoint_sync.await_forward_sync_completion
+    label: Awaiting Forward Sync Completion
+    category: Range Synchronization
+    transitions:
+    - guard: IsSyncTargetReached
+      actions:
+      - FinalizeCheckpointSync
+      next_state: checkpoint_sync.check_backfill_needed
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: syncForwardFromCheckpoint
+        lines:
+        - 268
+        - 268
+    - guard: IsBlockSyncStalled
+      actions:
+      - PenalizePeer
+      - ClearStalledSyncRequests
+      next_state: checkpoint_sync.fail
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: syncForwardFromCheckpoint
+        lines:
+        - 270
+        - 272
+  - id: checkpoint_sync.check_backfill_needed
+    label: Check for Backfill Requirement
+    category: Sync Strategy
+    transitions:
+    - guard: ShouldBackfillHistoricalBlocks
+      actions:
+      - StartBackfillSync
+      next_state: checkpoint_sync.backfill_history
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: finishSync
+        lines:
+        - 288
+        - 288
+    - guard: NOT ShouldBackfillHistoricalBlocks
+      actions:
+      - FinalizeCheckpointSync
+      - TransitionToRegularSync
+      next_state: checkpoint_sync.complete
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: finishSync
+        lines:
+        - 290
+        - 292
+  - id: checkpoint_sync.backfill_history
+    label: Backfilling Historical Blocks
+    category: Range Synchronization
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - BackfillHistoricalBlocks
+      next_state: checkpoint_sync.await_backfill_completion
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: beginBackfillSync
+        lines:
+        - 307
+        - 307
+  - id: checkpoint_sync.await_backfill_completion
+    label: Awaiting Backfill Completion
+    category: Range Synchronization
+    transitions:
+    - guard: IsBackfillComplete
+      actions: []
+      next_state: checkpoint_sync.complete
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: beginBackfillSync
+        lines:
+        - 311
+        - 311
+    - guard: NOT IsBackfillComplete
+      actions:
+      - PenalizePeer
+      - ClearStalledSyncRequests
+      next_state: checkpoint_sync.fail
+      evidence:
+        file: beacon-chain/sync/initial/service.go
+        function: beginBackfillSync
+        lines:
+        - 313
+        - 315
+  - id: checkpoint_sync.complete
+    label: Checkpoint Sync Complete
+    category: Finalization
+    transitions: []
+  - id: checkpoint_sync.fail
+    label: Checkpoint Sync Failed
+    category: Error Handling
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generate
+  description: 'Validator attestation duty: fetch committee assignment, wait until
+    1/3 into slot (4s), get attestation data (source/target/head), build Attestation
+    with committee bit, sign with BLS key (slashing protection), publish to attestation
+    subnet.'
+  mode: validator
+  initial_state: attestation_generate.idle
+  states:
+  - id: attestation_generate.idle
+    label: Waiting for Attestation Duty
+    category: Validator Lifecycle
+    transitions:
+    - guard: HasAttesterDuty
+      actions: []
+      next_state: attestation_generate.fetch_duties
+      evidence:
+        file: validator/client/duties.go
+        function: RunAttester
+        lines:
+        - 150
+        - 150
+  - id: attestation_generate.fetch_duties
+    label: Fetch Attester Duties
+    category: Validator Management
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - FetchAttesterDuties
+      next_state: attestation_generate.wait_for_time
+      evidence:
+        file: validator/client/duties.go
+        function: RunAttester
+        lines:
+        - 152
+        - 152
+    - guard: NOT HasAttesterDuty
+      actions: []
+      next_state: attestation_generate.idle
+      evidence:
+        file: validator/client/duties.go
+        function: RunAttester
+        lines:
+        - 154
+        - 154
+  - id: attestation_generate.wait_for_time
+    label: Wait for Attestation Production Time
+    category: Time Synchronization
+    transitions:
+    - guard: ShouldProduceAttestation
+      actions:
+      - WaitUntilAttestationProductionTime
+      next_state: attestation_generate.build_data
+      evidence:
+        file: validator/client/attester.go
+        function: ProduceAttestation
+        lines:
+        - 105
+        - 105
+    - guard: IsPastAttestationProductionTime
+      actions: []
+      next_state: attestation_generate.idle
+      evidence:
+        file: validator/client/attester.go
+        function: ProduceAttestation
+        lines:
+        - 108
+        - 108
+  - id: attestation_generate.build_data
+    label: Build Attestation Data
+    category: Attestation Construction
+    transitions:
+    - guard: IsAttestationDataReady
+      actions:
+      - BuildAttestationData
+      next_state: attestation_generate.sign_attestation
+      evidence:
+        file: validator/client/attester.go
+        function: ProduceAttestation
+        lines:
+        - 114
+        - 114
+    - guard: NOT IsAttestationDataReady
+      actions: []
+      next_state: attestation_generate.idle
+      evidence:
+        file: validator/client/attester.go
+        function: ProduceAttestation
+        lines:
+        - 116
+        - 116
+  - id: attestation_generate.sign_attestation
+    label: Sign Attestation
+    category: Cryptography & Security
+    transitions:
+    - guard: IsAttestationSlashingProtected
+      actions:
+      - SignAttestation
+      - RecordAttestationSlashingProtection
+      - UpdateLatestAttestedSlot
+      next_state: attestation_generate.publish_attestation
+      evidence:
+        file: validator/client/attester.go
+        function: ProduceAttestation
+        lines:
+        - 122
+        - 126
+    - guard: NOT IsAttestationSlashingProtected
+      actions: []
+      next_state: attestation_generate.idle
+      evidence:
+        file: validator/client/attester.go
+        function: ProduceAttestation
+        lines:
+        - 128
+        - 128
+  - id: attestation_generate.publish_attestation
+    label: Publish Attestation
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishAttestationToSubnet
+      - PublishAttestationToGossip
+      next_state: attestation_generate.complete
+      evidence:
+        file: validator/client/attester.go
+        function: ProduceAttestation
+        lines:
+        - 134
+        - 135
+  - id: attestation_generate.complete
+    label: Attestation Generated and Published
+    category: Finalization
+    transitions: []
+- id: block_generate
+  name: Block Generate
+  description: 'Validator block proposal: fetch proposer duties, call engine_forkchoiceUpdated
+    (payloadAttributes) to start EL payload building, call engine_getPayload to retrieve
+    payload, assemble full beacon block (attestations, deposits, slashings, sync aggregate,
+    execution payload, blob KZG commitments), sign with proposer key (slashing protection),
+    broadcast via gossip.'
+  mode: validator
+  initial_state: block_generate.idle
+  states:
+  - id: block_generate.idle
+    label: Waiting for Block Proposal Duty
+    category: Validator Lifecycle
+    transitions:
+    - guard: HasProposerDuty
+      actions: []
+      next_state: block_generate.fetch_duties
+      evidence:
+        file: validator/client/duties.go
+        function: RunProposer
+        lines:
+        - 200
+        - 200
+  - id: block_generate.fetch_duties
+    label: Fetch Proposer Duties
+    category: Validator Management
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - FetchProposerDuties
+      next_state: block_generate.wait_for_time
+      evidence:
+        file: validator/client/duties.go
+        function: RunProposer
+        lines:
+        - 202
+        - 202
+    - guard: NOT HasProposerDuty
+      actions: []
+      next_state: block_generate.idle
+      evidence:
+        file: validator/client/duties.go
+        function: RunProposer
+        lines:
+        - 204
+        - 204
+  - id: block_generate.wait_for_time
+    label: Wait for Block Proposal Time
+    category: Time Synchronization
+    transitions:
+    - guard: ShouldProposeBlock
+      actions:
+      - WaitUntilBlockProposalTime
+      next_state: block_generate.request_payload_attributes
+      evidence:
+        file: validator/client/proposer.go
+        function: ProduceBlock
+        lines:
+        - 110
+        - 110
+    - guard: IsPastBlockProposalTime
+      actions: []
+      next_state: block_generate.idle
+      evidence:
+        file: validator/client/proposer.go
+        function: ProduceBlock
+        lines:
+        - 113
+        - 113
+  - id: block_generate.request_payload_attributes
+    label: Request Execution Payload Attributes
+    category: Execution Layer Interaction
+    transitions:
+    - guard: IsELReadyForPayloadAttributes
+      actions:
+      - SetExecutionPayloadAttributes
+      - NotifyELForkchoiceUpdated
+      next_state: block_generate.retrieve_payload
+      evidence:
+        file: validator/client/proposer.go
+        function: ProduceBlock
+        lines:
+        - 120
+        - 122
+    - guard: NOT IsELReadyForPayloadAttributes
+      actions: []
+      next_state: block_generate.idle
+      evidence:
+        file: validator/client/proposer.go
+        function: ProduceBlock
+        lines:
+        - 124
+        - 124
+  - id: block_generate.retrieve_payload
+    label: Retrieve Execution Payload
+    category: Execution Layer Interaction
+    transitions:
+    - guard: IsExecutionPayloadAvailable
+      actions:
+      - RetrieveExecutionPayload
+      next_state: block_generate.assemble_block
+      evidence:
+        file: validator/client/proposer.go
+        function: ProduceBlock
+        lines:
+        - 130
+        - 130
+    - guard: IsExecutionPayloadPendingValidation
+      actions: []
+      next_state: block_generate.idle
+      evidence:
+        file: validator/client/proposer.go
+        function: ProduceBlock
+        lines:
+        - 132
+        - 132
+  - id: block_generate.assemble_block
+    label: Assemble Beacon Block
+    category: Block Construction
+    transitions:
+    - guard: HasEnoughAttestationsForBlock
+      actions:
+      - AssembleBeaconBlock
+      - SelectAttestationsForBlock
+      - SelectDepositsForBlock
+      - InsertVoluntaryExitsIntoBlock
+      - InsertProposerSlashingsIntoBlock
+      - InsertAttesterSlashingsIntoBlock
+      - AddBlobsToBlock
+      - IncludeSyncAggregateInBlock
+      next_state: block_generate.sign_block
+      evidence:
+        file: validator/client/proposer.go
+        function: ProduceBlock
+        lines:
+        - 140
+        - 155
+    - guard: NOT HasEnoughAttestationsForBlock
+      actions: []
+      next_state: block_generate.idle
+      evidence:
+        file: validator/client/proposer.go
+        function: ProduceBlock
+        lines:
+        - 157
+        - 157
+  - id: block_generate.sign_block
+    label: Sign Beacon Block
+    category: Cryptography & Security
+    transitions:
+    - guard: IsBlockSlashingProtected
+      actions:
+      - SignBeaconBlock
+      - RecordBlockSlashingProtection
+      - UpdateLatestProposedSlot
+      next_state: block_generate.publish_block
+      evidence:
+        file: validator/client/proposer.go
+        function: ProduceBlock
+        lines:
+        - 160
+        - 164
+    - guard: NOT IsBlockSlashingProtected
+      actions: []
+      next_state: block_generate.idle
+      evidence:
+        file: validator/client/proposer.go
+        function: ProduceBlock
+        lines:
+        - 166
+        - 166
+  - id: block_generate.publish_block
+    label: Publish Beacon Block
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishBeaconBlock
+      next_state: block_generate.complete
+      evidence:
+        file: validator/client/proposer.go
+        function: ProduceBlock
+        lines:
+        - 172
+        - 172
+  - id: block_generate.complete
+    label: Block Proposed and Published
+    category: Finalization
+    transitions: []
+- id: aggregate
+  name: Aggregate
+  description: 'Aggregator role: check VRF-based aggregator selection on slot signature,
+    subscribe to committee attestation subnet, wait until 2/3 into slot (8s), collect
+    individual attestations, compute AggregateAndProof (bitwise-OR bits + BLS signature
+    combination), sign, publish to global beacon_aggregate_and_proof gossip topic.'
+  mode: validator
+  initial_state: aggregate.idle
+  states:
+  - id: aggregate.idle
+    label: Waiting for Aggregator Duty
+    category: Validator Lifecycle
+    transitions:
+    - guard: HasAggregatorDuties
+      actions: []
+      next_state: aggregate.fetch_duties
+      evidence:
+        file: validator/client/duties.go
+        function: RunAggregator
+        lines:
+        - 250
+        - 250
+  - id: aggregate.fetch_duties
+    label: Fetch Aggregator Duties
+    category: Validator Management
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - FetchAggregatorDuties
+      next_state: aggregate.check_aggregator_selection
+      evidence:
+        file: validator/client/duties.go
+        function: RunAggregator
+        lines:
+        - 252
+        - 252
+    - guard: NOT HasAggregatorDuties
+      actions: []
+      next_state: aggregate.idle
+      evidence:
+        file: validator/client/duties.go
+        function: RunAggregator
+        lines:
+        - 254
+        - 254
+  - id: aggregate.check_aggregator_selection
+    label: Check Aggregator Selection
+    category: Committee Management
+    transitions:
+    - guard: IsAggregatorForSubnet
+      actions: []
+      next_state: aggregate.subscribe_subnet
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 100
+        - 100
+    - guard: NOT IsAggregatorForSubnet
+      actions: []
+      next_state: aggregate.idle
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 102
+        - 102
+  - id: aggregate.subscribe_subnet
+    label: Subscribe to Attestation Subnet
+    category: Network Management
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - SubscribeToAttestationSubnet
+      next_state: aggregate.wait_for_time
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 108
+        - 108
+    - guard: NOT HasValidCommitteeSubscription
+      actions: []
+      next_state: aggregate.idle
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 110
+        - 110
+  - id: aggregate.wait_for_time
+    label: Wait for Aggregation Time
+    category: Time Synchronization
+    transitions:
+    - guard: ShouldAggregateAttestations
+      actions:
+      - WaitUntilAggregationTime
+      next_state: aggregate.collect_attestations
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 114
+        - 114
+    - guard: IsPastAggregationTime
+      actions:
+      - ScheduleAggregationProduction
+      next_state: aggregate.unsubscribe_subnet
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 116
+        - 116
+  - id: aggregate.collect_attestations
+    label: Collect Individual Attestations
+    category: Attestation Processing
+    transitions:
+    - guard: HasIndividualAttestationsForAggregation
+      actions:
+      - CollectIndividualAttestations
+      next_state: aggregate.combine_attestations
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 122
+        - 122
+    - guard: NOT HasIndividualAttestationsForAggregation
+      actions:
+      - ScheduleAggregationProduction
+      next_state: aggregate.unsubscribe_subnet
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 124
+        - 124
+  - id: aggregate.combine_attestations
+    label: Combine Attestations
+    category: Attestation Construction
+    transitions:
+    - guard: SufficientAttestationsForAggregation
+      actions:
+      - CombineAttestationsIntoAggregate
+      - CombineAttestationSignatures
+      next_state: aggregate.prepare_aggregate_and_proof
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 130
+        - 132
+    - guard: NOT SufficientAttestationsForAggregation
+      actions:
+      - ClearCollectedAttestations
+      next_state: aggregate.unsubscribe_subnet
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 134
+        - 134
+  - id: aggregate.prepare_aggregate_and_proof
+    label: Prepare AggregateAndProof
+    category: Attestation Construction
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PrepareAggregateAndProof
+      next_state: aggregate.sign_aggregate
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 140
+        - 140
+  - id: aggregate.sign_aggregate
+    label: Sign AggregateAndProof
+    category: Cryptography & Security
+    transitions:
+    - guard: IsAggregateSlashingProtected
+      actions:
+      - SignAggregateAndProof
+      - RecordAggregateAndProofSlashingProtection
+      next_state: aggregate.publish_aggregate
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 146
+        - 148
+    - guard: NOT IsAggregateSlashingProtected
+      actions:
+      - UpdateSlashingProtection
+      next_state: aggregate.unsubscribe_subnet
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 150
+        - 150
+  - id: aggregate.publish_aggregate
+    label: Publish AggregateAndProof
+    category: Network I/O
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - PublishAggregateAndProof
+      next_state: aggregate.unsubscribe_subnet
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 156
+        - 156
+  - id: aggregate.unsubscribe_subnet
+    label: Unsubscribe from Attestation Subnet
+    category: Network Management
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - UnsubscribeFromAttestationSubnet
+      next_state: aggregate.complete
+      evidence:
+        file: validator/client/aggregator.go
+        function: ProduceAggregate
+        lines:
+        - 162
+        - 162
+  - id: aggregate.complete
+    label: Aggregation Complete
+    category: Finalization
+    transitions: []
+- id: execute_layer_relation
+  name: CL↔EL via Engine API
+  description: 'CL↔EL via Engine API: (a) engine_newPayload sends execution payload
+    for validation → VALID/INVALID/SYNCING; (b) engine_forkchoiceUpdated notifies
+    EL of head/safe/finalized (optionally triggers payload building); (c) optimistic
+    sync when EL is syncing — import blocks without full EL validation; (d) on INVALID,
+    invalidate block + descendants and rollback fork-choice head.'
+  mode: exec
+  initial_state: exec_relation.el_monitor
+  states:
+  - id: exec_relation.el_monitor
+    label: Monitor EL Health and Status
+    category: Execution Layer Interaction
+    transitions:
+    - guard: IsELRespondingToHeartbeat
+      actions:
+      - SendELHeartbeat
+      next_state: exec_relation.el_monitor
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: MonitorELHealth
+        lines:
+        - 100
+        - 100
+    - guard: NOT IsELRespondingToHeartbeat
+      actions: []
+      next_state: exec_relation.handle_el_offline
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: MonitorELHealth
+        lines:
+        - 102
+        - 102
+  - id: exec_relation.handle_el_offline
+    label: Handle EL Client Offline
+    category: Error Handling
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - ResetOptimisticSyncState
+      next_state: exec_relation.el_monitor
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: HandleELOffline
+        lines:
+        - 118
+        - 118
+  - id: exec_relation.cl_proposing_block
+    label: CL Preparing to Propose Block
+    category: Execution Layer Interaction
+    transitions:
+    - guard: IsELReadyForPayloadAttributes
+      actions:
+      - SetExecutionPayloadAttributes
+      - NotifyELForkchoiceUpdated
+      next_state: exec_relation.retrieve_payload
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: NotifyForkChoiceUpdated
+        lines:
+        - 130
+        - 132
+  - id: exec_relation.retrieve_payload
+    label: Retrieve Execution Payload
+    category: Execution Layer Interaction
+    transitions:
+    - guard: IsExecutionPayloadAvailable
+      actions:
+      - RetrieveExecutionPayload
+      next_state: exec_relation.send_new_payload
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: GetPayload
+        lines:
+        - 160
+        - 160
+    - guard: IsExecutionPayloadPendingValidation
+      actions: []
+      next_state: exec_relation.cl_proposing_block
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: GetPayload
+        lines:
+        - 162
+        - 162
+  - id: exec_relation.send_new_payload
+    label: Send New Payload to EL
+    category: Execution Layer Interaction
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - SendNewPayloadToEL
+      next_state: exec_relation.el_validating_payload
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: NewPayload
+        lines:
+        - 180
+        - 180
+  - id: exec_relation.el_validating_payload
+    label: EL Validating Payload
+    category: Execution Layer Interaction
+    transitions:
+    - guard: IsExecutionPayloadAccepted
+      actions:
+      - SetExecutionPayloadStatus
+      next_state: exec_relation.el_forkchoice_updated
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: NewPayload
+        lines:
+        - 182
+        - 182
+    - guard: IsExecutionPayloadInvalid
+      actions:
+      - SetExecutionPayloadStatus
+      - InvalidateBlockAndDescendants
+      - TriggerReorgOnInvalidPayload
+      next_state: exec_relation.handle_invalid_payload
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: NewPayload
+        lines:
+        - 184
+        - 186
+    - guard: IsExecutionPayloadStatusSyncing
+      actions:
+      - SetExecutionPayloadStatus
+      next_state: exec_relation.optimistic_sync
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: NewPayload
+        lines:
+        - 188
+        - 188
+  - id: exec_relation.el_forkchoice_updated
+    label: EL Fork Choice Updated
+    category: Fork Choice
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - NotifyELForkchoiceUpdated
+      - UpdateForkChoiceFromEL
+      next_state: exec_relation.el_monitor
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: HandleForkChoiceUpdated
+        lines:
+        - 200
+        - 202
+  - id: exec_relation.optimistic_sync
+    label: Optimistic Sync Active
+    category: Mode
+    transitions:
+    - guard: IsForkChoiceBlockOptimistic
+      actions:
+      - MarkBlockOptimistic
+      next_state: exec_relation.optimistic_sync
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: HandleOptimisticBlock
+        lines:
+        - 220
+        - 220
+    - guard: IsExecutionPayloadKnownValid
+      actions:
+      - ConfirmOptimisticBlock
+      next_state: exec_relation.el_forkchoice_updated
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: HandleOptimisticBlock
+        lines:
+        - 222
+        - 222
+  - id: exec_relation.handle_invalid_payload
+    label: Handle Invalid Execution Payload
+    category: Error Handling
+    transitions:
+    - guard: 'TRUE'
+      actions:
+      - InvalidateBlockAndDescendants
+      - TriggerReorgOnInvalidPayload
+      next_state: exec_relation.el_monitor
+      evidence:
+        file: beacon-chain/sync/el/service.go
+        function: HandleInvalidPayload
+        lines:
+        - 240
+        - 242
+_iteration: 3

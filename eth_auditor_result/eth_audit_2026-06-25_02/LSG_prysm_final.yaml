@@ -1,0 +1,332 @@
+workflows:
+- id: initial_sync
+  name: initial_sync
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+    This includes the P2P layer interactions for peer discovery, selection, scoring,
+    and request/response handling.
+  mode: ''
+  initial_state: initial_sync.awaiting_peers
+  states:
+  - id: initial_sync.awaiting_peers
+    label: Awaiting Minimum Peers
+    category: p2p_gate
+    transitions:
+    - guard: HasMinimumSyncPeers
+      actions: []
+      next_state: initial_sync.selecting_sync_target
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: waitForMinimumPeers
+        lines:
+        - 330
+        - 347
+      method_calls:
+      - s.cfg.P2P.Peers().BestNonFinalized
+      - time.Sleep
+      normalized_methods:
+      - WaitForSuitablePeers
+      scenario_ids:
+      - p2p_peer_status_gate
+      transition_type: static
+    - guard: IsContextDone
+      actions: []
+      next_state: initial_sync.aborted
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: waitForMinimumPeers
+        lines:
+        - 333
+        - 335
+      method_calls:
+      - s.ctx.Err
+      normalized_methods:
+      - AbortOrRestartSync
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.selecting_sync_target
+    label: Selecting Sync Target
+    category: targeting
+    transitions:
+    - guard: ArePeersAvailable
+      actions:
+      - CalculateHeadAndTargetEpochs
+      next_state: initial_sync.fetching_and_processing_batches
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher_utils.go
+        function: calculateHeadAndTargetEpochs
+        lines:
+        - 347
+        - 363
+      method_calls:
+      - f.chain.HeadSlot
+      - f.p2p.Peers().BestNonFinalized
+      normalized_methods:
+      - SelectSyncTarget
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.fetching_and_processing_batches
+    label: Fetching and Processing Batches
+    category: download
+    transitions:
+    - guard: IsReadyToRequest
+      actions:
+      - RequestBlocksByRange
+      - QueueBlobRangeRequest
+      - ImportBatch
+      next_state: initial_sync.fetching_and_processing_batches
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+        function: fetchBlocksFromPeer
+        lines:
+        - 451
+        - 500
+      method_calls:
+      - fetchBlocksFromPeer
+      - requestBlobs
+      - batchImporter
+      normalized_methods:
+      - FetchBlocksByRange
+      - FetchBlobSidecarsByRange
+      - ApplyBlockBatch
+      scenario_ids: []
+      transition_type: normal
+    - guard: IsHardForkActive
+      actions: []
+      next_state: initial_sync.fetching_and_processing_batches
+      evidence:
+        file: beacon-chain/sync/rpc_blob_sidecars_by_range.go
+        function: blobSidecarsByRangeRPCHandler
+        lines:
+        - 66
+        - 69
+      method_calls:
+      - slots.ToEpoch
+      - params.BeaconConfig().ElectraForkEpoch
+      normalized_methods:
+      - CheckP2PProtocolBoundary
+      scenario_ids: []
+      transition_type: boundary
+    - guard: IsPendingRequest
+      actions: []
+      next_state: initial_sync.fetching_and_processing_batches
+      evidence:
+        file: beacon-chain/sync/initial-sync/blocks_fetcher.go
+        function: requestBlocks
+        lines:
+        - 742
+        - 742
+      method_calls:
+      - f.rateLimiter.Remaining
+      normalized_methods:
+      - CheckStaticRequestLimits
+      scenario_ids: []
+      transition_type: static
+    - guard: IsErrorPeerFault
+      actions:
+      - PenalizePeer
+      next_state: initial_sync.fetching_and_processing_batches
+      evidence:
+        file: beacon-chain/sync/initial-sync/round_robin.go
+        function: updatePeerScorerStats
+        lines:
+        - 464
+        - 476
+      method_calls:
+      - isPunishableError
+      - verification.IsBlobValidationFailure
+      - s.downscorePeer
+      normalized_methods:
+      - ValidateBlobSidecars
+      - PenalizePeer
+      scenario_ids:
+      - invalid_batch_retry
+      - blob_inclusion_proof_failure
+      transition_type: error
+    - guard: IsBatchRequestFailed
+      actions:
+      - RetryBatch
+      next_state: initial_sync.fetching_and_processing_batches
+      evidence:
+        file: beacon-chain/sync/backfill/worker.go
+        function: handleBlocks
+        lines:
+        - 122
+        - 126
+      method_calls:
+      - sync.SendBeaconBlocksByRangeRequest
+      - b.withRetryableError
+      normalized_methods:
+      - FetchBlocksByRange
+      - RetryRangeRequest
+      scenario_ids:
+      - invalid_batch_retry
+      - blob_inclusion_proof_failure
+      transition_type: error
+    - guard: HasReachedHeadSlot
+      actions:
+      - SetForwardSynced
+      next_state: initial_sync.sync_complete
+      evidence:
+        file: beacon-chain/sync/initial-sync/round_robin.go
+        function: syncToNonFinalizedEpoch
+        lines:
+        - 127
+        - 145
+      method_calls:
+      - s.processFetchedDataRegSync
+      - queue.stop
+      normalized_methods:
+      - ApplyBlockBatch
+      - CompleteInitialSync
+      scenario_ids: []
+      transition_type: normal
+  - id: initial_sync.sync_complete
+    label: Sync Complete
+    category: completion
+    transitions:
+    - guard: ShouldResync
+      actions:
+      - StartSync
+      next_state: initial_sync.awaiting_peers
+      evidence:
+        file: beacon-chain/sync/initial-sync/service.go
+        function: Resync
+        lines:
+        - 309
+        - 328
+      method_calls:
+      - s.synced.UnSet
+      - s.waitForMinimumPeers
+      - s.roundRobinSync
+      normalized_methods:
+      - DetectSyncStall
+      - WaitForSuitablePeers
+      - StartRangeSync
+      scenario_ids: []
+      transition_type: error
+  - id: initial_sync.aborted
+    label: Aborted
+    category: completion
+    transitions: []
+generated_at: '2026-06-25T02:23:04.831042+00:00'
+guards:
+- name: HasMinimumSyncPeers
+  category: peer
+  description: Checks if the node is connected to the minimum number of peers required
+    for syncing.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsBatchRequestFailed
+  category: error
+  description: Checks if the result of a batch download request contains an error.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsErrorPeerFault
+  category: peer
+  description: Determines if a batch error code implies the peer is at fault and should
+    be penalized.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsHardForkActive
+  category: fork
+  description: Checks if a specific hard fork is active on the network.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsPendingRequest
+  category: network
+  description: Checks if a response corresponds to a pending, registered request.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsReadyToRequest
+  category: state
+  description: Checks if the sync manager is ready to request blocks, blobs, and other
+    data by range.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ArePeersAvailable
+  category: peer
+  description: Checks if there are any available peers to connect to for a given task.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: HasReachedHeadSlot
+  category: boundary
+  description: Checks if the block range download process has reached the peer's reported
+    head slot.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: IsContextDone
+  category: error
+  description: Checks if the service's context has been canceled, typically for shutdown.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ShouldResync
+  category: mode
+  description: Checks if the node has fallen too far behind the current clock slot,
+    indicating it should resynchronize.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+actions:
+- name: PenalizePeer
+  category: peer
+  description: Applies a negative score or penalty to a peer that has provided bad
+    responses or misbehaved.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: QueueBlobRangeRequest
+  category: state
+  description: Adds a new blob sync request by range to the sync manager.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: RequestBlocksByRange
+  category: network
+  description: Creates and sends a request to a peer for a range of beacon blocks.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: RetryBatch
+  category: error
+  description: Retries a single sync batch, potentially assigning it to a new peer.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: StartSync
+  category: mode
+  description: Initiates the chain synchronization process.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: CalculateHeadAndTargetEpochs
+  category: state
+  description: Calculates the current head and target epochs for syncing based on
+    peer data.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: SetForwardSynced
+  category: state
+  description: Updates the node's internal state to reflect whether it is caught up
+    with the chain head.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null
+- name: ImportBatch
+  category: block
+  description: Imports a batch of blocks into the local chain.
+  evidence_file: null
+  evidence_function: null
+  evidence_lines: null

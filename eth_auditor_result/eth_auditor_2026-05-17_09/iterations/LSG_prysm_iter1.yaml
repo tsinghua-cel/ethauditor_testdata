@@ -1,0 +1,715 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Performs initial synchronization by downloading historical blocks and
+    validating state transitions until reaching the network head.
+  mode: sync
+  initial_state: initial_sync.waiting
+  states:
+  - id: initial_sync.waiting
+    label: Waiting For Initial Sync
+    category: network
+    transitions:
+    - guard: NodeIsSyncing
+      actions:
+      - RequestBeaconBlocksByRange
+      next_state: initial_sync.fetching_blocks
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: waitForInitialSync
+        lines:
+        - 446
+        - 453
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: SyncTargetIsReached
+      actions: []
+      next_state: initial_sync.completed
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: waitForInitialSync
+        lines:
+        - 448
+        - 449
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: initial_sync.fetching_blocks
+    label: Fetching Blocks
+    category: network
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - SelectAlternateSyncPeer
+      next_state: initial_sync.waiting
+      evidence: null
+    - guard: IsDenebFork
+      actions:
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.fetching_blobs
+      evidence: null
+    - guard: BlockBatchIsValid
+      actions:
+      - ApplyStateTransition
+      next_state: initial_sync.processing_aggregate
+      evidence: null
+  - id: initial_sync.fetching_blobs
+    label: Fetching Blobs
+    category: network
+    transitions:
+    - guard: BlobSidecarsByRangeResponseReceived
+      actions:
+      - ApplyStateTransition
+      next_state: initial_sync.processing_aggregate
+      evidence: null
+  - id: initial_sync.processing_aggregate
+    label: Processing Sync Aggregate
+    category: state
+    transitions:
+    - guard: SyncCommitteeSignatureIsValid
+      actions:
+      - ProcessSyncAggregate
+      next_state: initial_sync.waiting
+      evidence:
+        file: beacon-chain/core/altair/block.go
+        function: ProcessSyncAggregate
+        lines:
+        - 47
+        - 56
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: initial_sync.completed
+    label: Sync Completed
+    category: mode
+    transitions: []
+- id: regular_sync
+  name: Regular Sync
+  description: Maintains chain head via GossipSub, processes blocks and sync aggregates.
+  mode: state_machine
+  initial_state: regular_sync.idle
+  states:
+  - id: regular_sync.idle
+    label: Idle
+    category: sync
+    transitions:
+    - guard: SyncCommitteeSignatureIsValid
+      actions:
+      - CalculateSyncCommitteeRewards
+      - ProcessSyncAggregate
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/core/altair/block.go
+        function: ProcessSyncAggregate
+        lines:
+        - 47
+        - 56
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: IsEpochBoundary
+      actions:
+      - ProcessEpochTransition
+      next_state: regular_sync.idle
+      evidence: null
+    - guard: PayloadStatusIsValid
+      actions:
+      - SendNewPayload
+      - ApplyStateTransition
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/blockchain/receive_block.go
+        function: validateExecutionAndConsensus
+        lines:
+        - 208
+        - 243
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: PayloadStatusIsInvalid
+      actions:
+      - InvalidateBlock
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/blockchain/receive_block.go
+        function: validateExecutionOnBlock
+        lines:
+        - 608
+        - 622
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: LightClientUpdateIsValid
+      actions:
+      - SaveLightClientUpdate
+      next_state: regular_sync.idle
+      evidence:
+        file: beacon-chain/light-client/lightclient.go
+        function: IsBetterUpdate
+        lines:
+        - 594
+        - 674
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: SyncDistanceExceedsThreshold
+      actions:
+      - FallbackToRangeSync
+      next_state: regular_sync.idle
+      evidence: null
+    - guard: ParentBlockIsMissing
+      actions:
+      - FetchMissingParentBlock
+      - QueueOrphanBlock
+      next_state: regular_sync.idle
+      evidence: null
+- id: checkpoint_sync
+  name: Checkpoint Sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block, verifies state root against weak subjectivity checkpoint, initializes
+    fork-choice from anchor.
+  mode: state_machine
+  initial_state: checkpoint_sync.check_local_origin
+  states:
+  - id: checkpoint_sync.check_local_origin
+    label: Check Local Origin Database
+    category: state
+    transitions:
+    - guard: BlockIsKnown
+      actions: []
+      next_state: checkpoint_sync.complete
+      evidence:
+        file: beacon-chain/sync/checkpoint/api.go
+        function: Initialize
+        lines:
+        - 44
+        - 58
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: none
+      actions: []
+      next_state: checkpoint_sync.download_data
+      evidence:
+        file: beacon-chain/sync/checkpoint/api.go
+        function: Initialize
+        lines:
+        - 44
+        - 58
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.download_data
+    label: Download Finalized Checkpoint Data
+    category: network
+    transitions:
+    - guard: CheckpointSourceUnreachable
+      actions: []
+      next_state: checkpoint_sync.abort
+      evidence:
+        file: beacon-chain/sync/checkpoint/api.go
+        function: Initialize
+        lines:
+        - 44
+        - 58
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: none
+      actions:
+      - FetchWeakSubjectivityState
+      next_state: checkpoint_sync.save_origin
+      evidence:
+        file: beacon-chain/sync/checkpoint/api.go
+        function: Initialize
+        lines:
+        - 44
+        - 58
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.save_origin
+    label: Save Checkpoint Origin
+    category: state
+    transitions:
+    - guard: none
+      actions:
+      - InitializeAnchorState
+      - InitializeForkChoiceFromAnchor
+      next_state: checkpoint_sync.compute_weak_subjectivity
+      evidence:
+        file: beacon-chain/db/kv/wss.go
+        function: SaveOrigin
+        lines:
+        - 21
+        - 115
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.compute_weak_subjectivity
+    label: Compute Weak Subjectivity Checkpoint
+    category: state
+    transitions:
+    - guard: CheckpointSourceUnreachable
+      actions:
+      - FetchWeakSubjectivityState
+      next_state: checkpoint_sync.verify_weak_subjectivity
+      evidence:
+        file: beacon-chain/sync/checkpoint/weak-subjectivity.go
+        function: ComputeWeakSubjectivityCheckpoint
+        lines:
+        - 20
+        - 32
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: none
+      actions:
+      - FetchWeakSubjectivityState
+      next_state: checkpoint_sync.verify_weak_subjectivity
+      evidence:
+        file: beacon-chain/sync/checkpoint/weak-subjectivity.go
+        function: ComputeWeakSubjectivityCheckpoint
+        lines:
+        - 20
+        - 32
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.verify_weak_subjectivity
+    label: Verify Weak Subjectivity Configuration
+    category: state
+    transitions:
+    - guard: WeakSubjectivityCheckFailed
+      actions: []
+      next_state: checkpoint_sync.abort
+      evidence:
+        file: beacon-chain/blockchain/weak_subjectivity_checks.go
+        function: VerifyWeakSubjectivity
+        lines:
+        - 55
+        - 91
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: none
+      actions:
+      - VerifyCheckpointStateRoot
+      - BackfillHistoricalBlocks
+      next_state: checkpoint_sync.complete
+      evidence:
+        file: beacon-chain/blockchain/weak_subjectivity_checks.go
+        function: VerifyWeakSubjectivity
+        lines:
+        - 55
+        - 91
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.complete
+    label: Checkpoint Sync Complete
+    category: state
+    transitions: []
+  - id: checkpoint_sync.abort
+    label: Checkpoint Sync Aborted
+    category: state
+    transitions: []
+- id: attestation_generate
+  name: Attestation Generate
+  description: Flow of formatting, validating, and saving unaggregated and aggregated
+    attestations.
+  mode: standard
+  initial_state: attestation_generate.receive
+  states:
+  - id: attestation_generate.receive
+    label: Receive Attestation
+    category: validation
+    transitions:
+    - guard: AttestationIsDuplicate
+      actions:
+      - DropInvalidAttestation
+      next_state: attestation_generate.discarded
+      evidence:
+        file: beacon-chain/operations/attestations/kv/unaggregated.go
+        function: SaveUnaggregatedAttestation
+        lines:
+        - 24
+        - 29
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "seen, err := c.hasSeenBit(att)\n\tif err != nil {\n\t\treturn err\n\
+          \t}\n\tif seen {\n\t\treturn nil\n\t}"
+    - guard: AttestationIsNew
+      actions:
+      - QueueAttestation
+      next_state: attestation_generate.convert
+      evidence:
+        file: beacon-chain/operations/attestations/kv/unaggregated.go
+        function: SaveUnaggregatedAttestation
+        lines:
+        - 37
+        - 41
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tc.unAggregateAttLock.Lock()\n\tdefer c.unAggregateAttLock.Unlock()\n\
+          \tc.unAggregatedAtt[id] = att\n\n\treturn nil"
+  - id: attestation_generate.convert
+    label: Convert Attestation To Indexed
+    category: fork
+    transitions:
+    - guard: IsElectraFork
+      actions: []
+      next_state: attestation_generate.indexed_electra
+      evidence:
+        file: proto/prysm/v1alpha1/attestation/attestation_utils.go
+        function: ConvertToIndexed
+        lines:
+        - 49
+        - 55
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\tif attestation.Version() >= version.Electra {\n\t\treturn &ethpb.IndexedAttestationElectra{\n\
+          \t\t\tData:             attestation.GetData(),\n\t\t\tSignature:       \
+          \ attestation.GetSignature(),\n\t\t\tAttestingIndices: attIndices,\n\t\t\
+          }, nil\n\t}"
+    - guard: IsPreElectraFork
+      actions: []
+      next_state: attestation_generate.indexed_legacy
+      evidence:
+        file: proto/prysm/v1alpha1/attestation/attestation_utils.go
+        function: ConvertToIndexed
+        lines:
+        - 56
+        - 60
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "\treturn &ethpb.IndexedAttestation{\n\t\tData:             attestation.GetData(),\n\
+          \t\tSignature:        attestation.GetSignature(),\n\t\tAttestingIndices:\
+          \ attIndices,\n\t}, nil"
+  - id: attestation_generate.indexed_electra
+    label: Electra Indexed Form
+    category: state
+    transitions: []
+  - id: attestation_generate.indexed_legacy
+    label: Legacy Indexed Form
+    category: state
+    transitions: []
+  - id: attestation_generate.discarded
+    label: Discarded
+    category: state
+    transitions: []
+- id: block_generate
+  name: Block Generate
+  description: Propose a new beacon block, unblinding if necessary.
+  mode: standard
+  initial_state: propose
+  states:
+  - id: propose
+    label: Propose Block
+    category: validator
+    transitions:
+    - guard: BlockIsBlinded
+      actions: []
+      next_state: handle_blinded
+      evidence:
+        file: beacon-chain/rpc/prysm/v1alpha1/validator/proposer.go
+        function: ProposeBeaconBlock
+        lines:
+        - 279
+        - 346
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if block.IsBlinded(
+    - guard: ''
+      actions: []
+      next_state: broadcast
+      evidence:
+        file: beacon-chain/rpc/prysm/v1alpha1/validator/proposer.go
+        function: ProposeBeaconBlock
+        lines:
+        - 279
+        - 346
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: block, err := blocks.NewSignedBeaconBlock(req.Block)
+  - id: handle_blinded
+    label: Handle Blinded Block
+    category: exec
+    transitions:
+    - guard: PayloadBuildingIsConfigured
+      actions:
+      - SubmitBlindedBlock
+      - UnblindBlock
+      - AttachBlobSidecars
+      next_state: broadcast
+      evidence:
+        file: beacon-chain/rpc/prysm/v1alpha1/validator/proposer.go
+        function: handleBlindedBlock
+        lines:
+        - 372
+        - 401
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: 'if vs.BlockBuilder == nil || !vs.BlockBuilder.Configured() { return
+          nil, nil, errors.New("unconfigured block builder") }
+
+
+          payload, bundle, err := vs.BlockBuilder.SubmitBlindedBlock(ctx, block)
+
+          if err := copiedBlock.Unblind(payload); err != nil { return nil, nil, errors.Wrap(err,
+          "unblind failed") }
+
+          sidecars, err := unblindBlobsSidecars(copiedBlock, bundle)'
+  - id: broadcast
+    label: Broadcast Block
+    category: network
+    transitions:
+    - guard: ''
+      actions:
+      - PublishBlock
+      next_state: end
+      evidence:
+        file: beacon-chain/rpc/prysm/v1alpha1/validator/proposer.go
+        function: broadcastReceiveBlock
+        lines:
+        - 437
+        - 452
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: if err := vs.broadcastBlock(ctx, wg, block, root); err != nil {
+  - id: end
+    label: End
+    category: core
+    transitions: []
+- id: aggregate
+  name: aggregate
+  description: 'Aggregator role: check VRF-based aggregator selection, delay until
+    2/3 slot time, collect individual attestations, compute AggregateAndProof, sign,
+    and publish.'
+  mode: validator
+  initial_state: aggregate.check_selection
+  states:
+  - id: aggregate.check_selection
+    label: Check Aggregator Selection
+    category: logic
+    transitions:
+    - guard: SelectedAsAggregator
+      actions:
+      - ComputeAggregatorSelectionProof
+      - DelayUntilAttestationTime
+      next_state: aggregate.include_own
+      evidence:
+        file: validator/client/beacon-api/submit_aggregate_selection_proof.go
+        function: submitAggregateSelectionProof
+        lines:
+        - 18
+        - 51
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: '!SelectedAsAggregator'
+      actions: []
+      next_state: aggregate.done
+      evidence:
+        file: validator/client/beacon-api/submit_aggregate_selection_proof.go
+        function: submitAggregateSelectionProof
+        lines:
+        - 18
+        - 51
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: aggregate.include_own
+    label: Include Own Attestation
+    category: committee
+    transitions:
+    - guard: ValidatorIsActive
+      actions:
+      - IncludeOwnAttestation
+      next_state: aggregate.fetch_aggregate
+      evidence:
+        file: validator/client/beacon-api/submit_aggregate_selection_proof.go
+        function: submitAggregateSelectionProof
+        lines:
+        - 18
+        - 51
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: aggregate.fetch_aggregate
+    label: Fetch Aggregate from Beacon Node
+    category: rpc
+    transitions:
+    - guard: '!NoAttestationsCollected'
+      actions:
+      - TriggerAttestationAggregation
+      next_state: aggregate.sign_aggregate
+      evidence:
+        file: validator/client/beacon-api/submit_aggregate_selection_proof.go
+        function: aggregateAttestation
+        lines:
+        - 119
+        - 138
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: NoAttestationsCollected
+      actions:
+      - SkipEmptyAggregate
+      next_state: aggregate.done
+      evidence:
+        file: validator/client/beacon-api/submit_aggregate_selection_proof.go
+        function: aggregateAttestation
+        lines:
+        - 119
+        - 138
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: aggregate.sign_aggregate
+    label: Sign Aggregate and Proof
+    category: crypto
+    transitions:
+    - guard: ValidatorIsActive
+      actions:
+      - SignAggregateAndProof
+      next_state: aggregate.publish_aggregate
+      evidence:
+        file: validator/client/aggregate.go
+        function: aggregateAndProofSig
+        lines:
+        - 215
+        - 254
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: aggregate.publish_aggregate
+    label: Publish Aggregate to Network
+    category: network
+    transitions:
+    - guard: ValidatorIsActive
+      actions:
+      - PublishAggregateAndProof
+      next_state: aggregate.validate_gossip
+      evidence:
+        file: validator/client/aggregate.go
+        function: aggregateAndProofSig
+        lines:
+        - 215
+        - 254
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: aggregate.validate_gossip
+    label: Validate Aggregated Attestation
+    category: validation
+    transitions:
+    - guard: SignatureIsValid
+      actions:
+      - ValidateGossipMessage
+      next_state: aggregate.validate_indices
+      evidence:
+        file: beacon-chain/sync/validate_aggregate_proof.go
+        function: validateAggregatedAtt
+        lines:
+        - 149
+        - 241
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: '!SignatureIsValid'
+      actions:
+      - DropInvalidMessage
+      next_state: aggregate.done
+      evidence:
+        file: beacon-chain/sync/validate_aggregate_proof.go
+        function: validateAggregatedAtt
+        lines:
+        - 149
+        - 241
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: aggregate.validate_indices
+    label: Validate Attestation Indices
+    category: validation
+    transitions:
+    - guard: ValidatorIndexIsValid
+      actions: []
+      next_state: aggregate.done
+      evidence:
+        file: proto/prysm/v1alpha1/attestation/attestation_utils.go
+        function: IsValidAttestationIndices
+        lines:
+        - 192
+        - 221
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: '!ValidatorIndexIsValid'
+      actions:
+      - DropInvalidMessage
+      next_state: aggregate.done
+      evidence:
+        file: proto/prysm/v1alpha1/attestation/attestation_utils.go
+        function: IsValidAttestationIndices
+        lines:
+        - 192
+        - 221
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: aggregate.done
+    label: Done
+    category: terminal
+    transitions: []
+- id: execute_layer_relation
+  name: execute_layer_relation
+  description: State machine managing the consensus layer to execution layer communication
+    via the Engine API (newPayload, forkchoiceUpdated).
+  mode: event_driven
+  initial_state: execute_layer_relation.idle
+  states:
+  - id: execute_layer_relation.idle
+    label: Idle
+    category: waiting
+    transitions: []
+generated_at: '2026-05-17T09:33:44.659518+00:00'
+_iteration: 1
+_workflow: execute_layer_relation

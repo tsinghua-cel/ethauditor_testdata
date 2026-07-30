@@ -1,0 +1,398 @@
+workflows:
+- id: initial_sync
+  name: Initial Sync
+  description: Bulk-downloads blocks and catches the node up to the network head,
+    verifying state transitions and signatures.
+  mode: state_machine
+  initial_state: initial_sync.start
+  states:
+  - id: initial_sync.start
+    label: Initialize Services
+    category: state
+    transitions:
+    - guard: LocalNodeIsSyncing
+      actions:
+      - InitializeLightClient
+      - UpdateNodeSyncState
+      next_state: initial_sync.wait_for_peers
+      evidence:
+        file: beacon-chain/node/node.go
+        function: registerServices
+        lines:
+        - 353
+        - 440
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "if features.Get().EnableLightClient {\n\t\tlog.Debugln(\"Registering\
+          \ Light Client Store\")\n\t\tbeacon.registerLightClientStore()\n\t}"
+  - id: initial_sync.wait_for_peers
+    label: Wait for Sync Peers
+    category: state
+    transitions:
+    - guard: HasSufficientPeers
+      actions:
+      - UpdateSyncTarget
+      next_state: initial_sync.request_batches
+      evidence:
+        file: beacon-chain/sync/service.go
+        function: waitForInitialSync
+        lines:
+        - 446
+        - 453
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "func (s *Service) waitForInitialSync(ctx context.Context) error\
+          \ {\n\tselect {\n\tcase <-s.initialSyncComplete:\n\t\treturn nil"
+  - id: initial_sync.request_batches
+    label: Request Sync Batches
+    category: state
+    transitions:
+    - guard: IsSyncTargetValid
+      actions:
+      - RequestBlocksByRange
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.fetch_wait
+      evidence:
+        file: beacon-chain/node/node.go
+        function: registerSyncService
+        lines:
+        - 799
+        - 847
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "var initSync *initialsync.Service\n\tif err := b.services.FetchService(&initSync);\
+          \ err != nil {"
+  - id: initial_sync.fetch_wait
+    label: Wait for Batch Response
+    category: state
+    transitions:
+    - guard: SyncIsStalled
+      actions:
+      - ResetSyncChain
+      - SelectAlternatePeer
+      next_state: initial_sync.wait_for_peers
+      evidence: null
+    - guard: SyncBatchIsSequential
+      actions: []
+      next_state: initial_sync.validate_batch
+      evidence: null
+  - id: initial_sync.validate_batch
+    label: Validate Blocks and Signatures
+    category: state
+    transitions:
+    - guard: SyncBatchValidationFailed
+      actions:
+      - DecreasePeerScore
+      - DisconnectPeer
+      next_state: initial_sync.wait_for_peers
+      evidence:
+        file: beacon-chain/p2p/peers/scorers/gossip_scorer.go
+        function: newGossipScorer
+        lines:
+        - 28
+        - 36
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: func newGossipScorer(store *peerdata.Store, config *GossipScorerConfig)
+          *GossipScorer {
+    - guard: SyncCommitteeSignatureIsValid
+      actions:
+      - ComputeDomain
+      next_state: initial_sync.apply_blocks
+      evidence:
+        file: beacon-chain/core/altair/block.go
+        function: VerifySyncCommitteeSig
+        lines:
+        - 134
+        - 157
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "d, err := signing.Domain(s.Fork(), slots.ToEpoch(ps), params.BeaconConfig().DomainSyncCommittee,\
+          \ s.GenesisValidatorsRoot())\n\tif err != nil {\n\t\treturn err\n\t}\n\t\
+          //...\n\tif !sig.Eth2FastAggregateVerify(syncKeys, r) {\n\t\treturn errors.New(\"\
+          invalid sync committee signature\")\n\t}"
+  - id: initial_sync.apply_blocks
+    label: Apply State Transitions
+    category: state
+    transitions:
+    - guard: BlobsAreAvailable
+      actions:
+      - ApplyBlockStateTransition
+      next_state: initial_sync.update_fork_choice
+      evidence: null
+    - guard: OptimisticImportAllowed
+      actions:
+      - MarkBlockAsOptimistic
+      - ApplyBlockStateTransition
+      next_state: initial_sync.update_fork_choice
+      evidence: null
+  - id: initial_sync.update_fork_choice
+    label: Update Consensus View
+    category: state
+    transitions:
+    - guard: NewHeadIsOnDifferentFork
+      actions:
+      - ReorganizeChain
+      - UpdateHead
+      next_state: initial_sync.check_target
+      evidence: null
+    - guard: BlockIsKnownValid
+      actions:
+      - UpdateHead
+      next_state: initial_sync.check_target
+      evidence: null
+  - id: initial_sync.check_target
+    label: Check Target Head Slot
+    category: state
+    transitions:
+    - guard: SyncTargetReached
+      actions:
+      - SwitchToGossipSync
+      - UpdateNodeSyncState
+      next_state: initial_sync.complete
+      evidence:
+        file: beacon-chain/node/node.go
+        function: registerSyncService
+        lines:
+        - 799
+        - 847
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: "rs := regularsync.NewService(\n\t\tb.ctx,\n\t\tregularsync.WithDatabase(b.db),\n\
+          \t\tregularsync.WithP2P(b.fetchP2P()),\n\t\tregularsync.WithChainService(chainService),\n\
+          \t\tregularsync.WithInitialSync(initSync)"
+    - guard: LocalNodeIsSyncing
+      actions:
+      - RequestNextBlockBatch
+      next_state: initial_sync.request_batches
+      evidence: null
+  - id: initial_sync.complete
+    label: Initial Sync Complete
+    category: state
+    transitions: []
+- id: regular_sync
+  name: regular_sync
+  description: Processes regular beacon chain sync state transitions, sync committee
+    signatures, and light client updates.
+  mode: state_machine
+  initial_state: regular_sync.receive_sync_aggregate
+  states:
+  - id: regular_sync.receive_sync_aggregate
+    label: Process Sync Aggregate
+    category: state
+    transitions:
+    - guard: SignatureIsValid
+      actions:
+      - ApplyBlockStateTransition
+      - ComputeDomain
+      next_state: regular_sync.update_tracked_validators
+      evidence:
+        file: beacon-chain/core/altair/block.go
+        function: ProcessSyncAggregate
+        lines:
+        - 47
+        - 56
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: VerifySyncCommitteeSig(s, votedKeys, sync.SyncCommitteeSignature)
+  - id: regular_sync.update_tracked_validators
+    label: Update Tracked Validators
+    category: validator
+    transitions:
+    - guard: IsAltairActive
+      actions:
+      - UpdateValidatorStatuses
+      next_state: regular_sync.light_client_update
+      evidence:
+        file: beacon-chain/monitor/service.go
+        function: updateSyncCommitteeTrackedVals
+        lines:
+        - 280
+        - 296
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: helpers.CurrentPeriodSyncSubcommitteeIndices(state, idx)
+  - id: regular_sync.light_client_update
+    label: Generate Light Client Update
+    category: state
+    transitions:
+    - guard: IsAltairActive
+      actions:
+      - StoreLightClientUpdate
+      next_state: regular_sync.verify_deposits
+      evidence:
+        file: beacon-chain/light-client/lightclient.go
+        function: NewLightClientUpdateFromBeaconState
+        lines:
+        - 63
+        - 241
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: attestedEpoch < params.BeaconConfig().AltairForkEpoch
+  - id: regular_sync.verify_deposits
+    label: Verify Deposit Signatures
+    category: validation
+    transitions:
+    - guard: SignatureIsValid
+      actions:
+      - ProcessDeposit
+      next_state: regular_sync.completed
+      evidence:
+        file: beacon-chain/core/blocks/deposit.go
+        function: BatchVerifyDepositsSignatures
+        lines:
+        - 50
+        - 62
+        is_production: true
+        line_verified: true
+        test_reason: ''
+        excerpt: verifyDepositDataWithDomain(ctx, deposits, domain)
+  - id: regular_sync.completed
+    label: Completed Sync Transition
+    category: state
+    transitions: []
+- id: checkpoint_sync
+  name: checkpoint_sync
+  description: Fast bootstrap from a trusted finalized checkpoint. Fetches finalized
+    state+block, verifies state root against weak subjectivity checkpoint, initializes
+    fork-choice from anchor.
+  mode: LocalNodeIsSyncing
+  initial_state: checkpoint_sync.init
+  states:
+  - id: checkpoint_sync.init
+    label: Initialize Checkpoint Sync
+    category: state
+    transitions:
+    - guard: IsSyncTargetValid
+      actions:
+      - DownloadCheckpointState
+      next_state: checkpoint_sync.download
+      evidence:
+        file: beacon-chain/sync/checkpoint/api.go
+        function: Initialize
+        lines:
+        - 44
+        - 53
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.download
+    label: Download Finalized Data
+    category: network
+    transitions:
+    - guard: CheckpointSourceUnreachable
+      actions: []
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon-chain/sync/checkpoint/api.go
+        function: Initialize
+        lines:
+        - 53
+        - 56
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: LocalNodeIsSyncing
+      actions:
+      - StoreBeaconBlock
+      - SaveBeaconState
+      next_state: checkpoint_sync.save_origin
+      evidence:
+        file: beacon-chain/sync/checkpoint/api.go
+        function: Initialize
+        lines:
+        - 57
+        - 58
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.save_origin
+    label: Save Origin Checkpoint
+    category: state
+    transitions:
+    - guard: LocalNodeIsSyncing
+      actions:
+      - InitializeAnchorState
+      next_state: checkpoint_sync.verify_ws
+      evidence:
+        file: beacon-chain/db/kv/wss.go
+        function: SaveOrigin
+        lines:
+        - 21
+        - 36
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.verify_ws
+    label: Verify Weak Subjectivity
+    category: validation
+    transitions:
+    - guard: FutureWeakSubjectivityIgnored
+      actions:
+      - BypassValidation
+      next_state: checkpoint_sync.vuln_ws_bypass
+      evidence:
+        file: beacon-chain/blockchain/weak_subjectivity_checks.go
+        function: VerifyWeakSubjectivity
+        lines:
+        - 58
+        - 64
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: WeakSubjectivityCheckFailed
+      actions: []
+      next_state: checkpoint_sync.failed
+      evidence:
+        file: beacon-chain/blockchain/weak_subjectivity_checks.go
+        function: VerifyWeakSubjectivity
+        lines:
+        - 55
+        - 91
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+    - guard: LocalNodeIsSyncing
+      actions:
+      - PruneForkChoice
+      next_state: checkpoint_sync.completed
+      evidence:
+        file: beacon-chain/forkchoice/doubly-linked-tree/store.go
+        function: prune
+        lines:
+        - 200
+        - 241
+        is_production: true
+        line_verified: false
+        test_reason: ''
+        excerpt: ''
+  - id: checkpoint_sync.vuln_ws_bypass
+    label: '[VULN] Future Weak Subjectivity Ignored'
+    category: validation
+    transitions: []
+  - id: checkpoint_sync.failed
+    label: Failed
+    category: state
+    transitions: []
+  - id: checkpoint_sync.completed
+    label: Completed
+    category: state
+    transitions: []
+generated_at: '2026-05-10T14:47:38.089923+00:00'
+_iteration: 4
+_workflow: checkpoint_sync

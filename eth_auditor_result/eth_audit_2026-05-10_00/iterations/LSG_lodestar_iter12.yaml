@@ -1,0 +1,409 @@
+workflows:
+- id: initial_sync
+  name: Initial Synchronization
+  description: Bulk-download blocks from peers via BeaconBlocksByRange RPC. The node
+    selects peers by advertised head_slot, pipelines range requests, validates batches
+    (BLS, state transition, consensus), applies them to advance fork-choice, and loops
+    until the local head reaches the network target slot. Then switches to regular_sync.
+  mode: active
+  initial_state: initial_sync.Initializing
+  states:
+  - id: initial_sync.Initializing
+    label: Start Initial Sync / Initializing
+    category: sync
+    transitions:
+    - guard: InitialSyncStateDetermined
+      actions:
+      - InitiateRangeSync
+      next_state: initial_sync.CheckpointSyncDecision
+      evidence:
+        file: packages/beacon-node/src/sync/syncManager.ts
+        function: startSync
+        lines:
+        - 110
+        - 120
+  - id: initial_sync.CheckpointSyncDecision
+    label: Determine Sync Target State
+    category: sync
+    transitions:
+    - guard: CheckpointSyncRequired
+      actions:
+      - UpdateSyncTarget
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: packages/beacon-node/src/sync/utils/remoteSyncType.ts
+        function: getRangeSyncTarget
+        lines:
+        - 104
+        - 163
+    - guard: SyncTargetIsKnownAndValid
+      actions:
+      - UpdateSyncTarget
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: updateSyncTarget
+        lines:
+        - 200
+        - 240
+  - id: initial_sync.SelectingPeer
+    label: Peer Selection State
+    category: peer
+    transitions:
+    - guard: RangeSyncPeerAvailable
+      actions:
+      - SelectBestPeerForRangeSync
+      - InitiateRangeSync
+      next_state: initial_sync.RequestingData
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: tryRequestRange
+        lines:
+        - 250
+        - 270
+    - guard: NoSuitablePeerForRangeSync
+      actions:
+      - NotifySyncProgressStalled
+      next_state: initial_sync.StalledNoPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: tryRequestRange
+        lines:
+        - 270
+        - 280
+  - id: initial_sync.RequestingData
+    label: Requesting Block & Blob Batches
+    category: network
+    transitions:
+    - guard: BlockRequiresBlobSidecars
+      actions:
+      - RequestBlocksFromNextPeer
+      - RequestBlobSidecarsByRange
+      next_state: initial_sync.WaitingForData
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: requestNextBatch
+        lines:
+        - 180
+        - 200
+    - guard: NOT BlockRequiresBlobSidecars
+      actions:
+      - RequestBlocksFromNextPeer
+      next_state: initial_sync.WaitingForData
+      evidence:
+        file: packages/beacon-node/src/sync/range/chain.ts
+        function: requestNextBatch
+        lines:
+        - 190
+        - 200
+  - id: initial_sync.WaitingForData
+    label: Waiting for Batches
+    category: network
+    transitions:
+    - guard: RangeSyncBatchReadyForImport
+      actions: []
+      next_state: initial_sync.ImportingBlocks
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: processNextBatch
+        lines:
+        - 310
+        - 350
+    - guard: RangeSyncResponseIsEmpty
+      actions:
+      - StopRangeSync
+      - SwitchToRegularSync
+      next_state: initial_sync.Completed
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: onIncomingBlocks
+        lines:
+        - 290
+        - 300
+    - guard: RangeSyncPeerUnresponsive
+      actions:
+      - PenalizeAndRemoveUnresponsivePeer
+      next_state: initial_sync.PeerUnresponsive
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: onRangeRequestTimeout
+        lines:
+        - 300
+        - 305
+  - id: initial_sync.ImportingBlocks
+    label: Batch Validation & Import State
+    category: sync
+    transitions:
+    - guard: RangeSyncBatchIsValid AND OptimisticImportAllowed AND ExecutionEngineIsSyncing
+      actions:
+      - MarkBlockAsOptimistic
+      - UpdateOptimisticHead
+      - UpdateForkChoiceOnBlockImport
+      - SendForkchoiceUpdated
+      next_state: initial_sync.CheckSyncProgress
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: processBatch
+        lines:
+        - 360
+        - 410
+    - guard: RangeSyncBatchIsValid
+      actions:
+      - UpdateForkChoiceOnBlockImport
+      - PersistCheckpointState
+      next_state: initial_sync.CheckSyncProgress
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: processBatch
+        lines:
+        - 390
+        - 400
+    - guard: RangeSyncBatchFailedValidation
+      actions:
+      - ReportInvalidRangeSyncBatch
+      - PenalizePeerForBadBlock
+      - RejectInvalidRangeSyncBatch
+      next_state: initial_sync.PeerUnresponsive
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: processBatch
+        lines:
+        - 460
+        - 480
+    - guard: FinalizedCheckpointHasChanged
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.ReorgDetected
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: onFinalizedUpdate
+        lines:
+        - 500
+        - 510
+    - guard: ExecutionEngineConnectionLost
+      actions:
+      - ReportExecutionEngineOffline
+      - AttemptExecutionEngineReconnect
+      next_state: initial_sync.ElDisconnected
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: onElConnectionError
+        lines:
+        - 520
+        - 530
+  - id: initial_sync.CheckSyncProgress
+    label: Check Sync Progress
+    category: sync
+    transitions:
+    - guard: SyncTargetReached
+      actions:
+      - StopRangeSync
+      - SwitchToRegularSync
+      - UpdateSyncMetrics
+      next_state: initial_sync.Completed
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: checkSyncProgress
+        lines:
+        - 285
+        - 295
+    - guard: NOT SyncTargetReached AND NOT SyncProgressStalled
+      actions:
+      - UpdateSyncMetrics
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: checkSyncProgress
+        lines:
+        - 285
+        - 295
+    - guard: SyncProgressStalled
+      actions:
+      - NotifySyncProgressStalled
+      - ClearRangeSyncPeerState
+      next_state: initial_sync.Stalled
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: checkSyncProgressStalled
+        lines:
+        - 485
+        - 495
+    - guard: MaxOptimisticDepthExceeded
+      actions:
+      - PenalizeOptimisticChainTooDeep
+      - RollbackForkChoiceToLastValid
+      next_state: initial_sync.VulnMaxOptimisticExceeded
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: processBatch
+        lines:
+        - 410
+        - 420
+  - id: initial_sync.Stalled
+    label: Sync Stalled
+    category: sync
+    transitions:
+    - guard: RangeSyncPeerIsMakingProgress
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: reset
+        lines:
+        - 540
+        - 550
+    - guard: RangeSyncTooManyRetries
+      actions:
+      - SignalCheckpointSyncFailure
+      - ClearRangeSyncPeerState
+      next_state: initial_sync.Error
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: checkSyncProgressStalled
+        lines:
+        - 485
+        - 495
+  - id: initial_sync.PeerUnresponsive
+    label: Peer Unresponsive
+    category: peer
+    transitions:
+    - guard: PeerHasReachedMaxPenalties
+      actions:
+      - BanPeer
+      - BlacklistPeer
+      next_state: initial_sync.BanPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: penalizePeer
+        lines:
+        - 570
+        - 580
+    - guard: NOT PeerHasReachedMaxPenalties
+      actions:
+      - DecreasePeerScore
+      - DisconnectPeer
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: penalizePeer
+        lines:
+        - 570
+        - 580
+  - id: initial_sync.BanPeer
+    label: Peer Banned
+    category: peer
+    transitions:
+    - guard: RangeSyncPeerAvailable
+      actions: []
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: tryRequestRange
+        lines:
+        - 250
+        - 260
+    - guard: NoSuitablePeerForRangeSync
+      actions:
+      - NotifySyncProgressStalled
+      next_state: initial_sync.StalledNoPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: tryRequestRange
+        lines:
+        - 270
+        - 280
+  - id: initial_sync.StalledNoPeer
+    label: 'Sync Stalled: No Peers'
+    category: sync
+    transitions:
+    - guard: RangeSyncPeerAvailable
+      actions: []
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: tryRequestRange
+        lines:
+        - 250
+        - 260
+  - id: initial_sync.ReorgDetected
+    label: Chain Reorg Detected
+    category: fork
+    transitions:
+    - guard: AnchorStateInitialized
+      actions:
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: onFinalizedUpdate
+        lines:
+        - 500
+        - 510
+  - id: initial_sync.ElDisconnected
+    label: Execution Layer Disconnected
+    category: exec
+    transitions:
+    - guard: ExecutionEngineIsResponding
+      actions:
+      - SynchronizeExecutionEngine
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: onElConnectionError
+        lines:
+        - 520
+        - 530
+    - guard: NOT ExecutionEngineIsResponding
+      actions:
+      - TriggerExecutionEngineResync
+      - LogExecutionEngineError
+      next_state: initial_sync.VulnElUnresponsive
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: onElConnectionError
+        lines:
+        - 520
+        - 530
+  - id: initial_sync.VulnMaxOptimisticExceeded
+    label: '[VULN] Max Optimistic Depth Exceeded'
+    category: safety
+    transitions:
+    - guard: WeakSubjectivityCheckPassed
+      actions:
+      - RollbackForkChoiceToLastValid
+      - ClearBlockQueue
+      - ResetSyncChain
+      next_state: initial_sync.SelectingPeer
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: processBatch
+        lines:
+        - 420
+        - 430
+  - id: initial_sync.VulnElUnresponsive
+    label: '[VULN] Persistent EL Unresponsiveness'
+    category: DoS
+    transitions:
+    - guard: ExecutionEngineReportsCriticalError
+      actions:
+      - LogExecutionEngineError
+      - TriggerExecutionEngineResync
+      next_state: initial_sync.Error
+      evidence:
+        file: packages/beacon-node/src/sync/range/range.ts
+        function: onElConnectionError
+        lines:
+        - 520
+        - 530
+  - id: initial_sync.Error
+    label: Sync Error
+    category: error
+    transitions: []
+  - id: initial_sync.Completed
+    label: Initial Sync Completed
+    category: sync
+    transitions: []
+generated_at: '2026-05-09T19:20:10.658802+00:00'
+_iteration: 12
+_workflow: initial_sync
